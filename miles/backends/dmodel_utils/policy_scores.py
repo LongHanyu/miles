@@ -1,0 +1,128 @@
+from argparse import Namespace
+from collections.abc import Callable, Sequence
+from typing import TypeVar
+
+import torch
+import torch.nn.functional as F
+
+from miles.backends.training_utils.loss.hub.logit_processors import iter_response_rows, prepare_policy_logits
+from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy
+from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.sampling_mask import RolloutSamplingMask
+
+_ProjectionT = TypeVar("_ProjectionT")
+
+
+def install_rl_output_head(model) -> None:
+    """Upgrade DModel's ChunkedCrossEntropyOutputHead in-place to support chunked_projection."""
+    from dmodel.training.chunked_loss import ChunkedCrossEntropyOutputHead, get_chunked_cross_entropy_head
+
+    head = get_chunked_cross_entropy_head(model)
+    if head is None or hasattr(head, "chunked_projection"):
+        return
+
+    class _RLChunkedOutputHead(ChunkedCrossEntropyOutputHead):
+        def chunked_projection(
+            self,
+            hidden_chunks: Sequence[torch.Tensor],
+            projector: Callable[[int, int, torch.Tensor], _ProjectionT],
+            *,
+            chunk_tokens: int = 4096,
+        ) -> list[list[_ProjectionT]]:
+            return self(tuple(hidden_chunks), projector=projector, projection_chunk_tokens=chunk_tokens)
+
+        def forward(
+            self,
+            input: torch.Tensor | tuple[torch.Tensor, ...],
+            labels: torch.Tensor | None = None,
+            *,
+            ignore_index: int = -100,
+            projector: Callable[[int, int, torch.Tensor], _ProjectionT] | None = None,
+            projection_chunk_tokens: int = 4096,
+        ):
+            if projector is not None:
+                projected: list[list[_ProjectionT]] = []
+                for input_index, hidden in enumerate(input):
+                    input_results = []
+                    for start in range(0, max(1, hidden.shape[0]), projection_chunk_tokens):
+                        logits = F.linear(hidden[start : start + projection_chunk_tokens], self.weight)
+                        input_results.append(projector(input_index, start, logits))
+                    projected.append(input_results)
+                return projected
+            return super().forward(input, labels=labels, ignore_index=ignore_index)
+
+    head.__class__ = _RLChunkedOutputHead
+
+
+class DModelPolicyScores:
+    """Response-only scores projected from DModel hidden states in bounded chunks."""
+
+    def __init__(self, hidden: torch.Tensor, output_head, *, chunk_tokens: int = 4096):
+        self.hidden = hidden
+        self.output_head = output_head
+        self.chunk_tokens = chunk_tokens
+        self._score_anchor: torch.Tensor | None = None
+
+    @property
+    def device(self) -> torch.device:
+        return self.hidden.device
+
+    def sum(self, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+        source = self._score_anchor if self._score_anchor is not None else self.hidden
+        return source.sum(dtype=dtype) * 0
+
+    def get_log_probs_and_entropy(
+        self,
+        *,
+        args: Namespace,
+        unconcat_tokens: list[torch.Tensor],
+        total_lengths: list[int],
+        response_lengths: list[int],
+        with_entropy: bool,
+        entropy_requires_grad: bool,
+        non_loss_data: bool,
+        max_seq_lens: list[int] | None,
+        rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
+    ) -> dict[str, list[torch.Tensor]]:
+        chunks = list(
+            iter_response_rows(
+                self.hidden.squeeze(0),
+                args=args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+        )
+        selected_hidden = torch.cat([hidden for hidden, _, _ in chunks])
+        label_tensor = torch.cat([labels for _, labels, _ in chunks]).to(device=self.device, dtype=torch.long)
+        split_sizes = [labels.numel() for _, labels, _ in chunks]
+
+        def project(_input_index: int, token_offset: int, logits: torch.Tensor):
+            if logits.shape[0] == 0:
+                empty = logits.sum(dim=-1)
+                entropy = (empty if entropy_requires_grad else empty.detach()) if with_entropy else None
+                return empty, entropy
+            selected_tokens = label_tensor[token_offset : token_offset + logits.shape[0]]
+            logits = prepare_policy_logits(args, logits)
+            log_prob, entropy = calculate_log_probs_and_entropy(
+                logits,
+                selected_tokens,
+                get_parallel_state().tp.group,
+                with_entropy=with_entropy,
+                entropy_requires_grad=entropy_requires_grad,
+                chunk_size=args.log_probs_chunk_size,
+                true_on_policy=args.true_on_policy_mode,
+                vocab_size=getattr(args, "vocab_size", None),
+                temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
+                debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
+            )
+            return log_prob.reshape(-1), entropy.reshape(-1) if with_entropy else None
+
+        (projected,) = self.output_head.chunked_projection((selected_hidden,), project, chunk_tokens=self.chunk_tokens)
+        log_probs = torch.cat([log_prob for log_prob, _ in projected])
+        self._score_anchor = log_probs
+        result = {"log_probs": list(log_probs.split(split_sizes))}
+        if with_entropy:
+            entropy = torch.cat([entropy for _, entropy in projected])
+            result["entropy"] = list(entropy.split(split_sizes))
+        return result

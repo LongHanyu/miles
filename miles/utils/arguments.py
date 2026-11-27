@@ -440,7 +440,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--train-backend",
                 type=str,
-                choices=["megatron", "fsdp", "torchtitan"],
+                choices=["megatron", "fsdp", "torchtitan", "dmodel"],
                 default="megatron",
                 help="The backend for training.",
             )
@@ -861,16 +861,26 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
 
             # sampling
             parser.add_argument(
+                "--rollout-sample-max-retries",
+                type=int,
+                default=0,
+                help=(
+                    "Extra attempts for a training trajectory that raises an exception. "
+                    "Only the failed trajectory is reset; siblings continue and successful results "
+                    "are retained. Default 0 disables retries. Exhaustion propagates the error after "
+                    "siblings finish; fully-async rollout filters groups raising RolloutSampleError "
+                    "using async-unused-samples-handler instead. Explicit cancellation is never retried. "
+                    "Does not apply to eval, "
+                    "returned ABORTED samples, group reward failures, or stale-group recycling."
+                ),
+            )
+            parser.add_argument(
                 "--over-sampling-batch-size",
                 type=int,
                 default=None,
                 help=(
-                    "This defines the granularity of the sampling batch in the rollout function. "
-                    "When the number of available samples falls below the target, a sampling "
-                    "operation of size over_sampling_batch_size will be triggered."
-                    "Regardless of whether partial rollout is used or filters are applied, "
-                    "the sampling granularity is always determined by this value. "
-                    "If this value is None, rollout_batch_size will be used as the default over_sampling_batch_size."
+                    "Number of prompt groups fetched per rollout submission. Defaults to rollout_batch_size. "
+                    "Set to 1 to refill one group at a time when a group fails or is filtered."
                 ),
             )
             parser.add_argument(
@@ -1463,6 +1473,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "The maximum number of tokens per GPU for dynamic batch size. "
                     "Note that when enabling context parallel (CP), the max tokens per gpu should be around "
                     "`max_response_len // cp_size` instead of `max_response_len`."
+                ),
+            )
+            parser.add_argument(
+                "--agent-fleet-segment-max-tokens",
+                type=int,
+                default=0,
+                help=(
+                    "Split Agent Fleet SETA trajectories into overlapping next-token windows of at most "
+                    "this many tokens. Zero preserves the original segments. Causal attention restarts "
+                    "at window boundaries."
                 ),
             )
             parser.add_argument(
@@ -2969,6 +2989,10 @@ def parse_args(add_custom_arguments=None, entry="train", preprocess_args=None):
             from miles.backends.torchtitan_utils.arguments import load_torchtitan_args
 
             args = load_torchtitan_args(extra_args_provider=add_miles_arguments)
+        elif backend == "dmodel":
+            from miles.backends.dmodel_utils.arguments import load_dmodel_args
+
+            args = load_dmodel_args(extra_args_provider=add_miles_arguments)
         else:
             from miles.backends.fsdp_utils.arguments import load_fsdp_args
 
@@ -2978,7 +3002,12 @@ def parse_args(add_custom_arguments=None, entry="train", preprocess_args=None):
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
 
         if args.hf_checkpoint:
-            args.num_layers = resolve_fsdp_num_layers(load_hf_config(args.hf_checkpoint))
+            hf_config = load_hf_config(args.hf_checkpoint)
+            args.num_layers = resolve_fsdp_num_layers(hf_config)
+            if backend == "dmodel":
+                from miles.backends.dmodel_utils.arguments import bind_dmodel_hf_args
+
+                bind_dmodel_hf_args(args, hf_config)
 
         if backend == "fsdp":
             assert args.context_parallel_size == 1, "Context parallelism is not supported for FSDP backend."
@@ -3013,6 +3042,10 @@ def parse_args(add_custom_arguments=None, entry="train", preprocess_args=None):
         from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 
         validate_torchtitan_args(args)
+    elif backend == "dmodel":
+        from miles.backends.dmodel_utils.arguments import validate_dmodel_args
+
+        validate_dmodel_args(args)
     else:
         from miles.backends.fsdp_utils.arguments import validate_hybrid_shard_args, validate_kernel_backend_args
 
@@ -3930,6 +3963,7 @@ def miles_validate_args(args):
             f"chunk={args.offload_train_disk_chunk_mb}MB, moments={args.stream_optimizer_state_moment_dtype}"
         )
 
+    assert args.rollout_sample_max_retries >= 0, "--rollout-sample-max-retries must be nonnegative"
     if args.async_max_concurrent_samples is not None:
         assert args.async_max_concurrent_samples >= args.n_samples_per_prompt, (
             f"--async-max-concurrent-samples ({args.async_max_concurrent_samples}) must be at least "
@@ -3992,10 +4026,7 @@ def miles_validate_args(args):
         if args.over_sampling_batch_size is None:
             args.over_sampling_batch_size = args.rollout_batch_size
 
-        assert args.over_sampling_batch_size >= args.rollout_batch_size, (
-            f"over_sampling_batch_size {args.over_sampling_batch_size} should be greater than or equal to "
-            f"rollout_batch_size {args.rollout_batch_size}"
-        )
+        assert args.over_sampling_batch_size > 0, "over_sampling_batch_size must be positive"
 
         if args.num_epoch is not None:
             if args.num_rollout is not None:
