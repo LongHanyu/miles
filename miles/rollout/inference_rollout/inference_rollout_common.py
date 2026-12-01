@@ -19,6 +19,7 @@ from miles.rollout.base_types import (
 )
 from miles.rollout.generate_hub.single_turn import generate
 from miles.rollout.generate_utils.generate_endpoint_utils import policy_uses_routing_key
+from miles.rollout.generate_utils.group import generate_group
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.rollout.rm_hub import async_rm, batched_async_rm
 from miles.utils.lifecycle import TrajectoryLifecycle
@@ -257,14 +258,9 @@ async def generate_and_rm_group(
         except Exception as exc:
             logger.warning(f"{log_prefix} Failed incremental per-sample prompt save: {exc}")
 
-    def _on_task_done(done_task: asyncio.Task) -> None:
+    def record_sample(res):
         nonlocal has_nonzero_var
-        if sample_done_callback is not None:
-            sample_done_callback()
-        if not save_incremental or done_task.cancelled() or done_task.exception() is not None:
-            return
         try:
-            res = done_task.result()
             finished = res if isinstance(res, list) else [res]
             added = False
             for s in finished:
@@ -285,50 +281,27 @@ async def generate_and_rm_group(
         except Exception as exc:
             logger.warning(f"{log_prefix} Failed scheduling incremental per-sample prompt save: {exc}")
 
-    results: list[Any] = [None] * len(group)
-    pending_slots: list[tuple[int, asyncio.Task]] = []
-    for idx, sample in enumerate(group):
+    async def generate_sample(idx, sample):
         if idx in resumed_slots:
-            results[idx] = resumed_slots[idx]
-            if sample_done_callback is not None:
-                sample_done_callback()
-            continue
-        current_sampling_params = sampling_params.copy()
+            return resumed_slots[idx]
+        params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
-            current_sampling_params["sampling_seed"] = args.rollout_seed + idx
-        task = asyncio.create_task(
-            generate_and_rm(
-                state,
-                sample,
-                current_sampling_params,
-                evaluation=evaluation,
-                rollout_id=rollout_id,
-            )
-        )
-        if sample_done_callback is not None or save_incremental:
-            # fires on success, exception, and cancellation, so in-flight accounting is conserved
-            task.add_done_callback(_on_task_done)
-        pending_slots.append((idx, task))
+            params["sampling_seed"] = args.rollout_seed + idx
+        result = await generate_and_rm(state, sample, params, evaluation=evaluation, rollout_id=rollout_id)
+        if save_incremental:
+            record_sample(result)
+        return result
 
     try:
-        if pending_slots:
-            tasks = [task for _, task in pending_slots]
-            try:
-                gathered = await asyncio.gather(*tasks)
-            except BaseException:
-                # cancel siblings and let them settle: the group returns only after every
-                # sample task is done, so no orphan generation or in-flight credit outlives it
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            for (slot_idx, _), res in zip(pending_slots, gathered, strict=True):
-                results[slot_idx] = res
+        group = await generate_group(
+            group,
+            generate_sample,
+            max_retries=0 if evaluation else getattr(args, "rollout_sample_max_retries", 0),
+            sample_done_callback=sample_done_callback,
+        )
     finally:
         if pending_save_tasks:
             await asyncio.gather(*tuple(pending_save_tasks), return_exceptions=True)
-
-    group = results
     logger.debug(f"{log_prefix} [group] All {len(group)} samples completed")
     if state.aborted:
         return group

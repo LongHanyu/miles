@@ -46,3 +46,26 @@ def test_over_sampling_rounds(rollout_env, expected_rounds):
     requests_count = len(env.mock_server.request_log)
     expected_requests = expected_rounds * env.args.over_sampling_batch_size
     assert requests_count == expected_requests, f"Expected {expected_rounds} round(s) = {expected_requests} requests"
+
+
+@pytest.mark.parametrize(
+    "rollout_env",
+    [
+        integration_env_config(
+            [
+                "--rollout-batch-size", "2",
+                "--over-sampling-batch-size", "1",
+                "--dynamic-sampling-filter-path", "test:filter_by_reward",
+            ],
+            data_rows=_DATA_ROWS[:2],
+        )
+    ],
+    indirect=True,
+)
+def test_refill_one_filtered_group(rollout_env):
+    with function_registry.temporary("test:filter_by_reward", filter_by_reward):
+        out = load_and_call_train(rollout_env.args, rollout_env.data_source)
+
+    assert len(out.samples) == 2
+    assert all(group[0].reward == 1 for group in out.samples)
+    assert len(rollout_env.mock_server.request_log) == 3

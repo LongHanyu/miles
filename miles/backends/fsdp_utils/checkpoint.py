@@ -77,7 +77,7 @@ def _write_checkpoint_metadata(path: Path, metadata: dict[str, Any]) -> None:
     tmp_path.replace(path)
 
 
-def load(actor: Any) -> dict[str, Any] | None:
+def load(actor: Any, *, optimizer_state_cls: type[Stateful] = OptimizerState, strict: bool = False) -> dict[str, Any] | None:
     """Load checkpoint from disk.
 
     Loads model weights and optionally optimizer state from separate directories.
@@ -107,6 +107,8 @@ def load(actor: Any) -> dict[str, Any] | None:
     lr_scheduler_dir = checkpoint_dir / "lr_scheduler"
 
     if not model_dir.exists():
+        if strict:
+            raise FileNotFoundError(model_dir)
         logger.info(f"[FSDP] Model checkpoint {model_dir} not found; skipping load.")
         return None
 
@@ -118,20 +120,26 @@ def load(actor: Any) -> dict[str, Any] | None:
         dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
         logger.info(f"[FSDP] Loaded model from {model_dir}")
     except Exception as e:
+        if strict:
+            raise
         logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
         return None
 
     # Load optimizer state (optional)
     load_optimizer = not getattr(actor.args, "no_load_optim", False) and hasattr(actor, "optimizer")
     if load_optimizer and optimizer_dir.exists():
-        optimizer_state = OptimizerState(actor.model, actor.optimizer)
+        optimizer_state = optimizer_state_cls(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         try:
             dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
     elif load_optimizer:
+        if strict:
+            raise FileNotFoundError(optimizer_dir)
         logger.info(f"[FSDP] Optimizer checkpoint not found at {optimizer_dir}, skipping optimizer load.")
 
     # Load LR scheduler state (optional)
@@ -143,8 +151,12 @@ def load(actor: Any) -> dict[str, Any] | None:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
     elif hasattr(actor, "lr_scheduler"):
+        if strict:
+            raise FileNotFoundError(lr_scheduler_dir)
         logger.info(f"[FSDP] LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load.")
 
     rng_state = None
@@ -189,7 +201,7 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
     dist.barrier()
 
 
-def save(actor: Any, iteration: int) -> None:
+def save(actor: Any, iteration: int, *, optimizer_state_cls: type[Stateful] = OptimizerState) -> None:
     """Save checkpoint to disk.
 
     Saves model weights and optimizer state to separate directories.
@@ -219,7 +231,7 @@ def save(actor: Any, iteration: int) -> None:
     # Save optimizer state (skip if --no-save-optim is set)
     save_optimizer_state = not getattr(actor.args, "no_save_optim", False)
     if save_optimizer_state and hasattr(actor, "optimizer") and actor.optimizer is not None:
-        optimizer_state = OptimizerState(actor.model, actor.optimizer)
+        optimizer_state = optimizer_state_cls(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
         dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir))
 
