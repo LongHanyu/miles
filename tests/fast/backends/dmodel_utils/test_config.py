@@ -155,7 +155,7 @@ def test_runtime_config_accepts_deepseek_ring_context_parallel():
 
 
 def test_relative_operator_config_is_resolved_from_dmodel_config(tmp_path):
-    config_path = tmp_path / "recipe" / "seta.yaml"
+    config_path = tmp_path / "recipe" / "model.yaml"
     assert _resolve_relative_path(config_path, "operators.yaml") == str(
         (config_path.parent / "operators.yaml").resolve()
     )
