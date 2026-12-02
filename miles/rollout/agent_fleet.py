@@ -23,7 +23,7 @@ def _assemble_episode(original, samples: list, receipt: dict):
     episode = copy(samples[0])
     episode.rollout_id = original.rollout_id
     episode.reward = receipt["reward"]
-    if any(sample.status == sample.Status.TRUNCATED for sample in samples):
+    if receipt.get("agent_stop_reason") or any(sample.status == sample.Status.TRUNCATED for sample in samples):
         episode.status = episode.Status.TRUNCATED
     episode.metadata = {**original.metadata, "agent_fleet_result": dict(receipt)}
     episode.branches = samples[1:]
