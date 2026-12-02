@@ -1,4 +1,4 @@
-"""Expand SETA episodes into exact segments for Megatron and DModel."""
+"""Convert Miles episodes into weighted GRPO training windows for Megatron or DModel."""
 
 import logging
 from copy import copy
@@ -93,7 +93,7 @@ def convert_episodes(args, samples):
 
     if max_segment_tokens:
         logger.info(
-            "Split SETA trajectories (max_tokens=%d): episodes=%d, segments=%d, input_tokens=%d, supervised=%d",
+            "Split training episodes (max_tokens=%d): episodes=%d, segments=%d, input_tokens=%d, supervised=%d",
             max_segment_tokens,
             len(samples),
             len(segments),

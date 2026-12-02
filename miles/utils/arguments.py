@@ -1480,7 +1480,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=0,
                 help=(
-                    "Split Agent Fleet SETA trajectories into overlapping next-token windows of at most "
+                    "Split training episodes into overlapping next-token windows of at most "
                     "this many tokens. Zero preserves the original segments. Causal attention restarts "
                     "at window boundaries."
                 ),

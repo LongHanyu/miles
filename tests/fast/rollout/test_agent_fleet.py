@@ -55,7 +55,7 @@ def test_episode_preserves_exact_tokens_masks_logprobs_groups_and_versions():
     assert samples == before and not original.branches
 
 
-def test_episode_to_seta_converter_preserves_group_denominator_and_windows():
+def test_episode_conversion_preserves_group_denominator_and_windows():
     episodes = []
     for index, reward in enumerate((0.0, 1.0)):
         original, samples, receipt = branch_samples()

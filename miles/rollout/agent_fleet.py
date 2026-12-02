@@ -1,4 +1,9 @@
-"""Convert native AvaCore Fleet traces into version-bound training episodes."""
+"""Build Miles training episodes from Harbor trial traces recorded through AvaCore.
+
+Agent Fleet dispatches the task to Harbor. AvaCore records the trial's model
+calls through its proxy. Miles converts those calls into branch samples and
+groups the samples under the trial's verifier reward.
+"""
 
 from copy import copy
 from dataclasses import replace
@@ -12,7 +17,7 @@ from miles.rollout.inference_rollout.inference_rollout_common import InferenceRo
 
 
 def _assemble_episode(original, samples: list, receipt: dict):
-    """Package AvaCore-converted branch samples into one GRPO episode."""
+    """Group the Miles branch samples from one Harbor trial into a single GRPO episode."""
     if not samples:
         raise ValueError("Episode assembly requires at least one branch sample")
     episode = copy(samples[0])
@@ -34,9 +39,9 @@ class FleetRollout(AvaCoreRollout):
             meta = node.message.metadata
             reason = meta["finish_reason"]["type"]
             if reason == "repeat":
-                raise RolloutSampleError("Fleet generation stopped on a repeated sequence")
+                raise RolloutSampleError("Model generation stopped on a repeated sequence")
             if reason not in {"stop", "length"}:
-                raise ValueError(f"Unexpected Fleet finish reason: {reason!r}")
+                raise ValueError(f"Unexpected model finish reason: {reason!r}")
             spans = meta.get("weight_versions")
             if spans is None:
                 matches = str(meta.get("weight_version")) == version
@@ -45,11 +50,11 @@ class FleetRollout(AvaCoreRollout):
                 offset = 0
                 for span in spans:
                     if str(span["version"]) != version or span["start"] != offset or span["end"] <= offset:
-                        raise ValueError("Unexpected Fleet policy version or token offset")
+                        raise ValueError("Unexpected policy version or token offset in the recorded trace")
                     offset = span["end"]
                 matches = offset == count
             if not matches:
-                raise ValueError(f"Fleet generation does not match published policy {version}")
+                raise ValueError(f"Recorded generation does not match published policy {version}")
         branches = await super().finish(sample, row, traces, reward, sampling_params, evaluation=evaluation)
         receipt = {
             **reward.metadata,
