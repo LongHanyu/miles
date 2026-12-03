@@ -52,20 +52,27 @@ class DModelStepRunner:
     """Drive RL forwards/backwards while preserving DModel FSDP sync semantics."""
 
     def __init__(
-        self, model, optimizer, scheduler, output_head, *, max_grad_norm: float, sync_every_microbatch: bool = False
+        self, model, optimizer, scheduler, output_head, *, max_grad_norm: float, sync_every_microbatch: bool = False, parallelism=None
     ):
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.output_head = output_head
+        self.parallelism = parallelism
         self.max_grad_norm = max_grad_norm
         self.sync_every_microbatch = sync_every_microbatch
 
     def _forward(self, batch: dict) -> DModelPolicyScores:
-        hidden = self.model(**dmodel_forward_kwargs(batch))
+        layout = None
+        if self.parallelism is not None and self.parallelism.ulysses_enabled:
+            from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
+
+            length = batch["tokens"].numel() * self.parallelism.context_parallel_size
+            layout = ContextShardLayout.from_parallelism(self.parallelism, length)
+        hidden = self.model(**dmodel_forward_kwargs(batch, context_layout=layout))
         if not isinstance(hidden, torch.Tensor):
             raise TypeError(f"DModel policy forward must return hidden states, got {type(hidden).__name__}")
-        return DModelPolicyScores(hidden, self.output_head)
+        return DModelPolicyScores(hidden, self.output_head, context_layout=layout)
 
     def forward_only_step(self, batches: Iterable[dict], compute: Callable) -> list:
         was_training = self.model.training

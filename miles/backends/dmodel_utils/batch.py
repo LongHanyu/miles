@@ -31,12 +31,8 @@ def _global_document_positions(batch: dict, local_positions: torch.Tensor) -> to
     return positions.unsqueeze(0)
 
 
-def dmodel_forward_kwargs(batch: dict) -> dict:
-    """Convert the already CP-local Miles THD batch to DModel's model contract.
-
-    ``get_batch`` owns CP slicing and padding.  Re-slicing here would apply the
-    zigzag transform twice when context parallelism is enabled.
-    """
+def dmodel_forward_kwargs(batch: dict, *, context_layout=None) -> dict:
+    """Bind Miles batches to native whole-pack Ulysses or per-document ring shards."""
     from dmodel.models.attention.metadata import PackedSequenceMetadata
 
     tokens = batch["tokens"]
@@ -49,6 +45,24 @@ def dmodel_forward_kwargs(batch: dict) -> dict:
         )
     if tokens.dtype != torch.long:
         raise ValueError(f"DModel token ids must be int64, got {tokens.dtype}")
+    if context_layout is not None:
+        # Ulysses exchanges sequence shards of the entire pack, while Miles loss
+        # masks are sharded independently for each episode window.
+        samples = batch["unconcat_tokens"]
+        length = context_layout.global_sequence_length
+        packed_length = sum(sample.numel() for sample in samples)
+        tail = length - packed_length
+        if tail < 0:
+            raise ValueError(f"DModel Ulysses pack exceeds layout length: {packed_length} > {length}")
+        ids = torch.nn.functional.pad(torch.cat(samples), (0, tail))
+        positions = torch.cat([
+            torch.arange(size, device=ids.device)
+            for size in [*(sample.numel() for sample in samples), tail]
+        ]).unsqueeze(0)
+        return {
+            "tokens": context_layout.shard(ids, sequence_dim=0).unsqueeze(0),
+            "varlen_metadata": PackedSequenceMetadata(document_positions=positions),
+        }
     return {
         "tokens": tokens,
         "varlen_metadata": PackedSequenceMetadata(

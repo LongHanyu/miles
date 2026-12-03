@@ -145,7 +145,7 @@ class DModelEngine:
             config=self.config.optimizer,
             foreach=False,
             parallelism_config=self.parallelism,
-            total_steps=None,
+            total_steps=self.config.training.max_steps,
             cpu_state_bucket_bytes=(
                 (args.dmodel_gpu_update_bucket_mb << 20)
                 if getattr(args, "dmodel_gpu_update_offload", False)
