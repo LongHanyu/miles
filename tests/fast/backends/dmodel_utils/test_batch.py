@@ -97,3 +97,30 @@ def test_packed_batch_requires_original_samples_for_cp_metadata():
 def test_packed_batch_rejects_invalid_shapes_and_dtype(tokens, positions):
     with pytest.raises(ValueError):
         dmodel_forward_kwargs({"tokens": tokens, "position_ids": positions})
+
+
+def test_ulysses_batch_rejects_tokens_over_layout_capacity():
+    from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
+
+    batch = {
+        "tokens": torch.arange(4).unsqueeze(0),
+        "position_ids": torch.arange(4).unsqueeze(0),
+        "unconcat_tokens": [torch.arange(5), torch.arange(4)],
+    }
+    with pytest.raises(ValueError, match="Ulysses pack exceeds layout length: 9 > 8"):
+        dmodel_forward_kwargs(batch, context_layout=ContextShardLayout(8, 1, 2, 0, 0))
+
+
+def test_ulysses_response_rows_cover_each_next_token_once():
+    from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
+    from miles.backends.dmodel_utils.ulysses import response_rows
+
+    lengths, responses = [5, 11, 7], [2, 0, 5]
+    predictions = {}
+    for rank in range(4):
+        layout = ContextShardLayout(32, 1, 4, 0, rank)
+        local_rows, slots = response_rows(layout, lengths, responses, "cpu")
+        global_rows = layout.shard(torch.arange(32), sequence_dim=0)[local_rows]
+        assert predictions.keys().isdisjoint(slots.tolist())
+        predictions.update(zip(slots.tolist(), global_rows.tolist(), strict=True))
+    assert [predictions[i] for i in range(7)] == [2, 3, 17, 18, 19, 20, 21]

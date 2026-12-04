@@ -60,8 +60,8 @@ def validate_dmodel_args(args) -> None:
     if enabled_unsupported:
         raise ValueError(f"Unsupported DModel backend options: {', '.join(enabled_unsupported)}")
     if not args.debug_train_only:
-        if not (args.fsdp_cpu_offload or args.dmodel_gpu_update_offload) or not args.colocate or not args.offload_rollout:
-            raise ValueError("DModel online training requires CPU optimizer state and colocated inference offload")
+        if not args.colocate or not args.offload_rollout:
+            raise ValueError("DModel online training requires colocated inference offload")
         if getattr(args, "lora_rank", 0) > 0:
             raise ValueError("DModel online publication does not support LoRA")
     if getattr(args, "dmodel_muon_prefetch", False) and (

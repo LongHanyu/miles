@@ -57,13 +57,8 @@ def test_argument_contract_accepts_initial_policy_backend():
     validate_dmodel_args(_args())
 
 
-def test_online_requires_cpu_optimizer_state_before_model_construction():
-    with pytest.raises(ValueError, match="CPU optimizer state"):
-        validate_dmodel_args(_args(debug_train_only=False))
-
-
-def test_argument_contract_accepts_muon_without_cpu_offload():
-    validate_dmodel_args(_args(optimizer="muon"))
+def test_online_argument_contract_accepts_gpu_resident_muon():
+    validate_dmodel_args(_args(debug_train_only=False, optimizer="muon"))
 
 
 def test_argument_contract_accepts_muon_gpu_update_offload():
@@ -152,6 +147,7 @@ def test_runtime_config_accepts_native_fsdp_cpu_offload():
 
 def test_runtime_config_accepts_deepseek_ring_context_parallel():
     validate_dmodel_config(_config(parallelism__cp_ring=2))
+    validate_dmodel_config(_config(parallelism__cp_ulysses=4))
 
 
 def test_relative_operator_config_is_resolved_from_dmodel_config(tmp_path):
@@ -168,7 +164,6 @@ def test_relative_operator_config_is_resolved_from_dmodel_config(tmp_path):
     [
         ("parallelism__tp", 2),
         ("parallelism__pp", 2),
-        ("parallelism__cp_ulysses", 2),
         ("model__attention_backend", "sdpa"),
         ("model__chunked_cross_entropy", False),
     ],
@@ -195,8 +190,6 @@ def test_missing_online_residency_policy_rejected(key):
 
 def test_optimizer_state_only_offload():
     online(fsdp_cpu_offload=False)
-    with pytest.raises(ValueError, match="CPU optimizer state"):
-        online(fsdp_cpu_offload=False, dmodel_gpu_update_offload=False)
 
 
 def test_generic_model_to_offload_stays_rejected():

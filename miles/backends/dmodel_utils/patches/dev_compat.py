@@ -9,70 +9,11 @@ import os
 import sys
 import threading
 
-import torch
-import torch.distributed as dist
-
 logger = logging.getLogger(__name__)
 _EXTENSION_BUILD_LOCKS: dict[str, threading.Lock] = {}
 _EXTENSION_LOCKS_GUARD = threading.Lock()
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_EXTENSION_BUILD_LOCKS.clear)
-
-
-def _is_nccl_backend() -> bool:
-    return dist.is_initialized() and "cuda:nccl" in dist.get_backend_config().split(",")
-
-
-def _patch_mixed_backend_checks() -> None:
-    """Allow DModel `dev` to work under Miles' `cpu:gloo,cuda:nccl` default process group."""
-    import dmodel.parallelism.config as pconfig
-    import dmodel.utils.nonfinite as nonfinite
-
-    # 1. ParallelismConfig mesh creation & nccl overrides
-    cls = pconfig.ParallelismConfig
-    if not getattr(cls, "_miles_mixed_backend_patched", False):
-        orig_build_mesh = cls.build_mesh
-        orig_overrides = cls._mesh_backend_override
-        orig_flatten = cls._flatten_mesh
-
-        def _build_mesh(self, backend: str = "nccl", *args, **kwargs):
-            if dist.is_initialized() and backend == "nccl":
-                configured = set(dist.get_backend_config().split(","))
-                if configured == {"cpu:gloo", "cuda:nccl"}:
-                    backend = "cpu:gloo,cuda:nccl"
-            return orig_build_mesh(self, backend=backend, *args, **kwargs)
-
-        def _overrides(self, backend: str, *args, **kwargs):
-            if backend == "cpu:gloo,cuda:nccl":
-                groups = orig_overrides(self, "nccl", *args, **kwargs)
-                return {name: (backend, options) for name, (_, options) in groups.items()} if groups else None
-            return orig_overrides(self, backend, *args, **kwargs)
-
-        def _flatten(self, mesh, backend: str, mesh_dim_name=None):
-            if backend == "cpu:gloo,cuda:nccl" and mesh.size() < self.world_size:
-                return mesh._flatten(
-                    mesh_dim_name,
-                    backend_override=(backend, self._new_nccl_options()),
-                )
-            return orig_flatten(self, mesh, backend, mesh_dim_name)
-
-        cls.build_mesh = _build_mesh
-        cls._mesh_backend_override = _overrides
-        cls._flatten_mesh = _flatten
-        cls._miles_mixed_backend_patched = True
-
-    # 3. _nonfinite_flag_sync_device
-    if not getattr(nonfinite, "_miles_mixed_backend_patched", False):
-        def _sync_device(*flags: torch.Tensor) -> torch.device:
-            if not _is_nccl_backend():
-                return flags[0].device
-            for flag in flags:
-                if flag.is_cuda:
-                    return flag.device
-            return torch.device("cuda", torch.cuda.current_device())
-
-        nonfinite._nonfinite_flag_sync_device = _sync_device
-        nonfinite._miles_mixed_backend_patched = True
 
 
 def _patch_compiled_autograd_import() -> None:
@@ -150,5 +91,4 @@ def _patch_extension_loader_lockf() -> None:
 def install_dmodel_dev_compat() -> None:
     _patch_compiled_autograd_import()
     _patch_strided_shard_offset_mode()
-    _patch_mixed_backend_checks()
     _patch_extension_loader_lockf()

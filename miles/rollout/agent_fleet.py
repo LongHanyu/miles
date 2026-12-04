@@ -22,7 +22,7 @@ def _assemble_episode(original, samples: list, receipt: dict):
         raise ValueError("Episode assembly requires at least one branch sample")
     episode = copy(samples[0])
     episode.rollout_id = original.rollout_id
-    if any(sample.status == sample.Status.TRUNCATED for sample in samples):
+    if receipt.get("agent_stop_reason") or any(sample.status == sample.Status.TRUNCATED for sample in samples):
         episode.status = episode.Status.TRUNCATED
     episode.metadata = {**original.metadata, **episode.metadata, "agent_fleet_result": dict(receipt)}
     episode.branches = samples[1:]

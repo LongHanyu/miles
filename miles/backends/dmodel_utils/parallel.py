@@ -41,7 +41,7 @@ def create_dmodel_parallel_state(parallelism) -> ParallelState:
     metrics_mesh = parallelism.get_mesh("dp_cp") if parallelism.context_parallel_size > 1 else dp_mesh
     metrics_gloo = _mesh_gloo_group(metrics_mesh)
     dp = _group_info(dp_mesh)
-    cp = _group_info(parallelism.get_mesh("cp_ring"))
+    cp = _group_info(parallelism.get_mesh("context_parallel")) if parallelism.context_parallel_size > 1 else None
     dp_cp = _group_info(metrics_mesh, gloo_group=metrics_gloo)
     self_group = dist.new_group([dist.get_rank()])
     self_info = GroupInfo(rank=0, size=1, group=self_group)
@@ -50,7 +50,7 @@ def create_dmodel_parallel_state(parallelism) -> ParallelState:
     return ParallelState(
         intra_dp=dp,
         intra_dp_cp=dp_cp,
-        cp=cp if parallelism.context_parallel_size > 1 else self_info,
+        cp=cp or self_info,
         tp=self_info,
         pp=self_info,
         ep=ep,

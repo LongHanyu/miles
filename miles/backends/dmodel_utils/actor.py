@@ -127,6 +127,7 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
             self.engine.output_head,
             max_grad_norm=self.engine.config.training.max_grad_norm,
             sync_every_microbatch=self.engine.config.training.gradient_accumulation_sync_grad,
+            parallelism=self.engine.parallelism,
         )
 
     def _before_optimizer_steps(self, rollout_id: int, rollout_data: dict) -> None:

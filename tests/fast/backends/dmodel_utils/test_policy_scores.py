@@ -2,12 +2,18 @@ from argparse import Namespace
 
 import pytest
 import torch
-from miles.backends.dmodel_utils.policy_scores import RLChunkedOutputHead as ChunkedCrossEntropyOutputHead
+from dmodel.training.chunked_loss import ChunkedCrossEntropyOutputHead
 
-from miles.backends.dmodel_utils.policy_scores import DModelPolicyScores
+from miles.backends.dmodel_utils.policy_scores import DModelPolicyScores, install_rl_output_head
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
 from miles.backends.training_utils.parallel import ParallelState, set_parallel_state
 from miles.utils.ft_utils.process_group_utils import GroupInfo
+
+
+def _rl_head(linear):
+    head = ChunkedCrossEntropyOutputHead.from_linear(linear)
+    install_rl_output_head(head)
+    return head
 
 
 def _parallel_state() -> ParallelState:
@@ -85,7 +91,7 @@ def test_chunked_policy_scores_match_dense_logits_and_gradients(monkeypatch):
     dense_linear = torch.nn.Linear(4, 9, bias=False)
     chunked_linear = torch.nn.Linear(4, 9, bias=False)
     chunked_linear.load_state_dict(dense_linear.state_dict())
-    chunked_head = ChunkedCrossEntropyOutputHead.from_linear(chunked_linear)
+    chunked_head = _rl_head(chunked_linear)
 
     dense_logits = dense_linear(dense_hidden).squeeze(0)
     dense_rows = dense_logits.index_select(0, torch.tensor([1, 2, 5]))
@@ -110,7 +116,7 @@ def test_chunked_policy_scores_match_dense_logits_and_gradients(monkeypatch):
 def test_chunked_policy_scores_reject_response_at_first_token():
     set_parallel_state(_parallel_state())
     hidden = torch.randn(1, 2, 4)
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
     source = DModelPolicyScores(hidden, head)
     try:
         source.get_log_probs_and_entropy(
@@ -130,6 +136,32 @@ def test_chunked_policy_scores_reject_response_at_first_token():
         raise AssertionError("expected response boundary rejection")
 
 
+def test_ulysses_policy_scores_use_long_response_labels(monkeypatch):
+    from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
+
+    set_parallel_state(_parallel_state())
+    monkeypatch.setattr("miles.backends.dmodel_utils.ulysses.all_reduce", lambda values, group: values)
+
+    def project(logits, labels, _group, **kwargs):
+        assert labels.dtype == torch.long and labels.device == logits.device
+        assert labels.tolist() == [2, 3]
+        return logits.log_softmax(-1).gather(-1, labels[:, None]).squeeze(-1), None
+
+    monkeypatch.setattr("miles.backends.dmodel_utils.policy_scores.calculate_log_probs_and_entropy", project)
+    hidden = torch.randn(1, 4, 4)
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
+    source = DModelPolicyScores(hidden, head, context_layout=ContextShardLayout(4, 1, 1, 0, 0))
+    scores = get_log_probs_and_entropy(
+        source,
+        args=_args(),
+        unconcat_tokens=[torch.arange(4, dtype=torch.int32)],
+        total_lengths=[4],
+        response_lengths=[2],
+        with_entropy=False,
+    )
+    assert scores["log_probs"][0].numel() == 2
+
+
 @pytest.mark.parametrize(("rank", "expected_local_rows"), [(0, 1), (1, 3)])
 def test_policy_scores_selects_local_zigzag_rows_for_cp(rank, expected_local_rows, monkeypatch):
     set_parallel_state(_cp_parallel_state(rank))
@@ -145,7 +177,7 @@ def test_policy_scores_selects_local_zigzag_rows_for_cp(rank, expected_local_row
         "miles.backends.dmodel_utils.policy_scores.calculate_log_probs_and_entropy",
         pure_scores,
     )
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
     scores = get_log_probs_and_entropy(
         DModelPolicyScores(torch.randn(1, 4, 4, requires_grad=True), head),
         args=_args(),
@@ -171,7 +203,7 @@ def test_policy_scores_offsets_packed_cp_samples(rank, expected_sizes, monkeypat
         "miles.backends.dmodel_utils.policy_scores.calculate_log_probs_and_entropy",
         pure_scores,
     )
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
     scores = get_log_probs_and_entropy(
         DModelPolicyScores(torch.randn(1, 8, 4, requires_grad=True), head),
         args=_args(),
@@ -185,7 +217,7 @@ def test_policy_scores_offsets_packed_cp_samples(rank, expected_sizes, monkeypat
 
 def test_projection_returns_autograd_tensors_and_omits_prompt_rows(monkeypatch):
     set_parallel_state(_parallel_state())
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
     hidden = torch.randn(1, 7, 4, requires_grad=True)
     projected_rows, backward_outputs = [], []
 
@@ -219,8 +251,8 @@ def test_projection_returns_autograd_tensors_and_omits_prompt_rows(monkeypatch):
 @pytest.mark.parametrize("entropy_requires_grad", [False, True])
 def test_empty_local_response_retains_output_head_backward_edge(monkeypatch, entropy_requires_grad):
     set_parallel_state(_parallel_state())
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
-    hidden = torch.randn(1, 2, 4, requires_grad=True)
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False, dtype=torch.bfloat16))
+    hidden = torch.randn(1, 2, 4, dtype=torch.bfloat16, requires_grad=True)
     source = DModelPolicyScores(hidden, head)
     seen = []
 
@@ -239,6 +271,7 @@ def test_empty_local_response_retains_output_head_backward_edge(monkeypatch, ent
         max_seq_lens=None,
         rollout_sampling_mask=None,
     )
+    assert result["log_probs"][0].dtype == result["entropy"][0].dtype == torch.float32
     assert result["log_probs"][0].numel() == 0
     assert result["entropy"][0].requires_grad == entropy_requires_grad
     source.sum(dtype=torch.float32).backward()
@@ -251,7 +284,7 @@ def test_second_sample_cannot_predict_across_document_boundary():
     set_parallel_state(_parallel_state())
     source = DModelPolicyScores(
         torch.randn(1, 4, 4),
-        ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False)),
+        _rl_head(torch.nn.Linear(4, 9, bias=False)),
     )
     with pytest.raises(ValueError, match="first packed token of any sample"):
         source.get_log_probs_and_entropy(
@@ -273,7 +306,7 @@ def test_true_on_policy_scales_before_bf16_conversion(monkeypatch):
     args.true_on_policy_mode = True
     args.bf16 = True
     hidden = torch.randn(1, 3, 4, requires_grad=True)
-    head = ChunkedCrossEntropyOutputHead.from_linear(torch.nn.Linear(4, 9, bias=False))
+    head = _rl_head(torch.nn.Linear(4, 9, bias=False))
     observed = []
 
     def record(logits, tokens, _group, **kwargs):

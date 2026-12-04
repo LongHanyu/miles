@@ -51,7 +51,6 @@ def load_dmodel_config(args) -> DictConfig:
     config.training.param_mixed_precision = "bfloat16"
     config.training.reduce_mixed_precision = "float32"
     config.training.max_grad_norm = args.clip_grad
-    config.training.max_steps = None
     config.training.global_batch_size = args.global_batch_size
     config.training.micro_batch_size = args.micro_batch_size
     config.system.save_final_checkpoint = False
@@ -70,12 +69,11 @@ def validate_dmodel_config(config: DictConfig) -> None:
     unsupported = {
         "parallelism.tp": parallel.tp,
         "parallelism.pp": parallel.pp,
-        "parallelism.cp_ulysses": parallel.cp_ulysses,
     }
     invalid = {name: value for name, value in unsupported.items() if value != 1}
     if invalid:
         rendered = ", ".join(f"{name}={value}" for name, value in sorted(invalid.items()))
-        raise ValueError(f"the DModel RL backend requires TP=PP=CP-ULYSSES=1; got {rendered}")
+        raise ValueError(f"the DModel RL backend requires TP=PP=1; got {rendered}")
     if config.model.attention_backend != "varlen":
         raise ValueError("the DModel RL backend requires model.attention_backend=varlen")
     if not config.model.chunked_cross_entropy:
