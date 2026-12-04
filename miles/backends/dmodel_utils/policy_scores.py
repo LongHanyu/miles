@@ -57,7 +57,8 @@ def install_rl_output_head(model) -> None:
 class DModelPolicyScores:
     """Response-only scores projected from DModel hidden states in bounded chunks."""
 
-    def __init__(self, hidden: torch.Tensor, output_head, *, chunk_tokens: int = 4096):
+    def __init__(self, hidden: torch.Tensor, output_head, *, chunk_tokens: int = 4096, context_layout=None):
+        self.context_layout = context_layout
         self.hidden = hidden
         self.output_head = output_head
         self.chunk_tokens = chunk_tokens
@@ -84,22 +85,30 @@ class DModelPolicyScores:
         max_seq_lens: list[int] | None,
         rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
     ) -> dict[str, list[torch.Tensor]]:
-        chunks = list(
-            iter_response_rows(
-                self.hidden.squeeze(0),
-                args=args,
-                unconcat_tokens=unconcat_tokens,
-                total_lengths=total_lengths,
-                response_lengths=response_lengths,
-            )
-        )
-        selected_hidden = torch.cat([hidden for hidden, _, _ in chunks])
-        label_tensor = torch.cat([labels for _, labels, _ in chunks]).to(device=self.device, dtype=torch.long)
-        split_sizes = [labels.numel() for _, labels, _ in chunks]
+        if any(response and response >= total for total, response in zip(total_lengths, response_lengths, strict=True)):
+            raise ValueError("Cannot predict the first packed token of any sample")
+        if self.context_layout is not None:
+            from miles.backends.dmodel_utils.ulysses import response_rows
+
+            local, indices = response_rows(self.context_layout, total_lengths, response_lengths, self.device)
+            selected_hidden = self.hidden.squeeze(0).index_select(0, local)
+            labels = torch.cat([
+                tokens[total - response :]
+                for tokens, total, response in zip(unconcat_tokens, total_lengths, response_lengths, strict=True)
+            ]).to(device=self.device, dtype=torch.long)
+            label_tensor = labels.index_select(0, indices)
+        else:
+            chunks = list(iter_response_rows(
+                self.hidden.squeeze(0), args=args, unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths, response_lengths=response_lengths, max_seq_lens=max_seq_lens,
+            ))
+            selected_hidden = torch.cat([hidden for hidden, _, _ in chunks])
+            label_tensor = torch.cat([labels for _, labels, _ in chunks]).to(device=self.device, dtype=torch.long)
+            split_sizes = [labels.numel() for _, labels, _ in chunks]
 
         def project(_input_index: int, token_offset: int, logits: torch.Tensor):
             if logits.shape[0] == 0:
-                empty = logits.sum(dim=-1)
+                empty = logits.sum(dim=-1, dtype=torch.float32)
                 entropy = (empty if entropy_requires_grad else empty.detach()) if with_entropy else None
                 return empty, entropy
             selected_tokens = label_tensor[token_offset : token_offset + logits.shape[0]]
@@ -120,9 +129,17 @@ class DModelPolicyScores:
 
         (projected,) = self.output_head.chunked_projection((selected_hidden,), project, chunk_tokens=self.chunk_tokens)
         log_probs = torch.cat([log_prob for log_prob, _ in projected])
-        self._score_anchor = log_probs
-        result = {"log_probs": list(log_probs.split(split_sizes))}
+        values = {"log_probs": log_probs}
         if with_entropy:
-            entropy = torch.cat([entropy for _, entropy in projected])
-            result["entropy"] = list(entropy.split(split_sizes))
-        return result
+            values["entropy"] = torch.cat([entropy for _, entropy in projected])
+        if self.context_layout is not None:
+            from miles.backends.dmodel_utils.ulysses import redistribute_scores
+
+            result = {
+                name: redistribute_scores(value, indices, total_lengths, response_lengths)
+                for name, value in values.items()
+            }
+            self._score_anchor = torch.cat(result["log_probs"])
+            return result
+        self._score_anchor = log_probs
+        return {name: list(value.split(split_sizes)) for name, value in values.items()}
