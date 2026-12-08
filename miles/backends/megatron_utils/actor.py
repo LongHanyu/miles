@@ -563,6 +563,8 @@ class MegatronTrainRayActor(TrainRayActor):
         num_microbatches: list[int],
         rollout_id: int,
         store_prefix: str = "",
+        *,
+        keep_train_mode: bool = False,
     ) -> dict[str, list[torch.Tensor]]:
 
         with timer(f"{store_prefix}log_probs"):
@@ -576,6 +578,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 store_prefix=store_prefix,
                 fp32_output=False,
                 use_rollout_sampling_mask=store_prefix == "" and self.args.use_sampling_support_replay,
+                keep_train_mode=keep_train_mode,
             )
 
     @with_logs
@@ -746,6 +749,12 @@ class MegatronTrainRayActor(TrainRayActor):
                             num_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="",
+                            keep_train_mode=(
+                                "sequence_group_ids" in rollout_data
+                                and self.args.advantage_estimator == "gspo"
+                                and not self.args.attention_dropout
+                                and not self.args.hidden_dropout
+                            ),
                         )
                     )
                     for m in all_replay_managers:
