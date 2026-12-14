@@ -718,15 +718,17 @@ class AvaCoreRollout:
                 sampling_params = {**sampling_params, "temperature": eff_temp}
                 sample.metadata["sampling_temperature"] = eff_temp
             sample.sampling_temperature = eff_temp
-        replay = {
-            **({"return_routed_experts": True} if self.args.use_rollout_routing_replay else {}),
-            **({"return_indexer_topk": True} if getattr(self.args, "use_rollout_indexer_replay", False) else {}),
-        }
+        if self.args.use_rollout_routing_replay:
+            # Fleet accepts this through sampling_params. Replay requires capture on every rollout.
+            sampling_params = {**sampling_params, "return_routed_experts": True}
+        generate_options = {}
+        if getattr(self.args, 'use_rollout_indexer_replay', False):
+            generate_options['return_indexer_topk'] = True
         if getattr(self.args, "rollout_top_logprobs_num", 0) and not evaluation:
             request = {"sampling_params": dict(sampling_params)}
             configure_rollout_topk_logprobs_request(self.args, request)
             sampling_params = request["sampling_params"]
-            replay["sampler_logprobs"] = dict(
+            generate_options["sampler_logprobs"] = dict(
                 count=self.args.rollout_top_logprobs_num,
                 temperature=eff_temp,
                 top_p=self.args.rollout_top_p,
@@ -740,7 +742,7 @@ class AvaCoreRollout:
                 if k not in ("repeat_min_count", "repeat_min_length", "repeat_max_length")
             }
 
-        traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
+        traces = await self.generate_fn(row, sampling_params=sampling_params, **generate_options)
         if not isinstance(traces, tuple) or not traces or not all(isinstance(t, Trace) for t in traces):
             raise TypeError("AvaCore generate must return a nonempty tuple of Trace objects")
         if any(
