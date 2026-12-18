@@ -12,6 +12,7 @@ from miles.backends.training_utils.data.context_parallel import (
     slice_log_prob_with_cp,
 )
 from miles.backends.training_utils.loss.hub.logit_processors import (
+    PolicyScoreSource,
     _iter_response_chunks,
     resolve_sample_temperature,
 )
@@ -43,7 +44,32 @@ def _candidate_ids(batch: RolloutBatch, sample: int, indices: torch.Tensor) -> t
     return ids
 
 
-def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, list[torch.Tensor]]:
+def _candidate_log_probs(
+    args: Namespace, batch: RolloutBatch, logits: torch.Tensor | PolicyScoreSource
+) -> dict[str, list[torch.Tensor]]:
+    if isinstance(logits, PolicyScoreSource):
+        responses = batch["response_lengths"]
+        temps = batch.get("rollout_temperatures")
+        if temps is not None and any(
+            not math.isclose(resolve_sample_temperature(args, temps, i), args.rollout_temperature, rel_tol=1e-6) for i in range(len(responses))
+        ):
+            raise ValueError("Chunked policy scores require a single rollout temperature")
+        result = logits.get_log_probs_and_entropy(
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=responses,
+            with_entropy=args.entropy_coef != 0 or args.observe_training_entropy,
+            entropy_requires_grad=args.entropy_coef != 0,
+            non_loss_data=False,
+            max_seq_lens=batch.get("max_seq_lens"),
+            rollout_sampling_mask=None,
+            candidate_ids=[_candidate_ids(batch, i, torch.arange(r)) for i, r in enumerate(responses)],
+        )
+        if args.use_kl_loss:
+            result["kl_log_probs"] = [row[:, 0] for row in result["selected"]]
+        return result
+
     from miles.backends.training_utils.loss.hub.chunked_lm_head import consume_chunked_lm_head_cache
 
     if (cached := consume_chunked_lm_head_cache(batch)) is not None:
@@ -177,7 +203,7 @@ def _regularization(
 def score_centering_loss_function(
     args: Namespace,
     batch: RolloutBatch,
-    logits: torch.Tensor,
+    logits: torch.Tensor | PolicyScoreSource,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     probabilities = _candidate_log_probs(args, batch, logits)

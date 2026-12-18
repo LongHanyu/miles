@@ -25,9 +25,9 @@ def response_rows(layout, total_lengths, response_lengths, device):
 
 
 def redistribute_scores(values, indices, total_lengths, response_lengths):
-    """Exchange only scalar scores, retaining the backward path to their native owners."""
+    """Exchange per-token scores, retaining the backward path to their native owners."""
     group = get_parallel_state().cp.group
-    packed = values.new_zeros(sum(response_lengths)).index_copy(0, indices, values)
+    packed = values.new_zeros((sum(response_lengths), *values.shape[1:])).index_copy(0, indices, values)
     full = all_reduce(packed, group=group)
     return [
         slice_log_prob_with_cp(part, total, response)

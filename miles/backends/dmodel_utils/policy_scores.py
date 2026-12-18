@@ -4,9 +4,11 @@ from typing import TypeVar
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from miles.backends.training_utils.loss.hub.logit_processors import iter_response_rows, prepare_policy_logits
 from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.sampling_mask import RolloutSamplingMask
 
@@ -28,8 +30,11 @@ def install_rl_output_head(model) -> None:
             projector: Callable[[int, int, torch.Tensor], _ProjectionT],
             *,
             chunk_tokens: int = 4096,
+            recompute: bool = False,
         ) -> list[list[_ProjectionT]]:
-            return self(tuple(hidden_chunks), projector=projector, projection_chunk_tokens=chunk_tokens)
+            return self(
+                tuple(hidden_chunks), projector=projector, projection_chunk_tokens=chunk_tokens, recompute=recompute
+            )
 
         def forward(
             self,
@@ -39,14 +44,23 @@ def install_rl_output_head(model) -> None:
             ignore_index: int = -100,
             projector: Callable[[int, int, torch.Tensor], _ProjectionT] | None = None,
             projection_chunk_tokens: int = 4096,
+            recompute: bool = False,
         ):
             if projector is not None:
+                def project(rows, weight, index, offset):
+                    return projector(index, offset, F.linear(rows, weight))
+
                 projected: list[list[_ProjectionT]] = []
                 for input_index, hidden in enumerate(input):
                     input_results = []
                     for start in range(0, max(1, hidden.shape[0]), projection_chunk_tokens):
-                        logits = F.linear(hidden[start : start + projection_chunk_tokens], self.weight)
-                        input_results.append(projector(input_index, start, logits))
+                        args = (hidden[start : start + projection_chunk_tokens], self.weight, input_index, start)
+                        # SC saves a vocabulary-sized softmax for backward. Recompute one projection at a time.
+                        if recompute and torch.is_grad_enabled():
+                            result = checkpoint(project, *args, use_reentrant=False, preserve_rng_state=False)
+                        else:
+                            result = project(*args)
+                        input_results.append(result)
                     projected.append(input_results)
                 return projected
             return super().forward(input, labels=labels, ignore_index=ignore_index)
@@ -84,6 +98,7 @@ class DModelPolicyScores:
         non_loss_data: bool,
         max_seq_lens: list[int] | None,
         rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
+        candidate_ids: list[torch.Tensor] | None = None,
     ) -> dict[str, list[torch.Tensor]]:
         if any(response and response >= total for total, response in zip(total_lengths, response_lengths, strict=True)):
             raise ValueError("Cannot predict the first packed token of any sample")
@@ -97,16 +112,37 @@ class DModelPolicyScores:
                 for tokens, total, response in zip(unconcat_tokens, total_lengths, response_lengths, strict=True)
             ]).to(device=self.device, dtype=torch.long)
             label_tensor = labels.index_select(0, indices)
+            if candidate_ids is not None:
+                candidates = torch.cat(candidate_ids).to(self.device).index_select(0, indices)
         else:
             chunks = list(iter_response_rows(
                 self.hidden.squeeze(0), args=args, unconcat_tokens=unconcat_tokens,
                 total_lengths=total_lengths, response_lengths=response_lengths, max_seq_lens=max_seq_lens,
+                include_response_indices=candidate_ids is not None,
             ))
             selected_hidden = torch.cat([hidden for hidden, _, _ in chunks])
             label_tensor = torch.cat([labels for _, labels, _ in chunks]).to(device=self.device, dtype=torch.long)
             split_sizes = [labels.numel() for _, labels, _ in chunks]
+            if candidate_ids is not None:
+                candidates = torch.cat([
+                    ids[torch.as_tensor(list(rows), dtype=torch.long)]
+                    for ids, (_, _, rows) in zip(candidate_ids, chunks, strict=True)
+                ]).to(self.device)
+
+        if candidate_ids is not None:
+            targets = torch.cat((label_tensor[:, None], candidates), dim=1)
 
         def project(_input_index: int, token_offset: int, logits: torch.Tensor):
+            if candidate_ids is not None:
+                return selected_log_probs_and_entropy(
+                    logits,
+                    targets[token_offset : token_offset + len(logits)],
+                    group=None,
+                    vocab_size=getattr(args, "vocab_size", None),
+                    temperature=args.rollout_temperature,
+                    chunk_size=args.log_probs_chunk_size,
+                    with_entropy=with_entropy,
+                )
             if logits.shape[0] == 0:
                 empty = logits.sum(dim=-1, dtype=torch.float32)
                 entropy = (empty if entropy_requires_grad else empty.detach()) if with_entropy else None
@@ -127,9 +163,13 @@ class DModelPolicyScores:
             )
             return log_prob.reshape(-1), entropy.reshape(-1) if with_entropy else None
 
-        (projected,) = self.output_head.chunked_projection((selected_hidden,), project, chunk_tokens=self.chunk_tokens)
+        kwargs = {"recompute": True} if candidate_ids is not None else {}
+        (projected,) = self.output_head.chunked_projection(
+            (selected_hidden,), project, chunk_tokens=self.chunk_tokens, **kwargs
+        )
         log_probs = torch.cat([log_prob for log_prob, _ in projected])
-        values = {"log_probs": log_probs}
+        key = "selected" if candidate_ids is not None else "log_probs"
+        values = {key: log_probs}
         if with_entropy:
             values["entropy"] = torch.cat([entropy for _, entropy in projected])
         if self.context_layout is not None:
@@ -139,7 +179,7 @@ class DModelPolicyScores:
                 name: redistribute_scores(value, indices, total_lengths, response_lengths)
                 for name, value in values.items()
             }
-            self._score_anchor = torch.cat(result["log_probs"])
+            self._score_anchor = torch.cat(result[key])
             return result
         self._score_anchor = log_probs
         return {name: list(value.split(split_sizes)) for name, value in values.items()}

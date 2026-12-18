@@ -267,3 +267,23 @@ def test_turn_credit_tracks_supervised_tokens_across_windows_and_padding(width):
         if not any(mask):
             assert not any(offsets)
     assert credit == [0.25, 0.25, -0.5, 0.75, 0.75] + [0.0] * 6
+
+
+def test_episode_candidates_preserve_masked_prefix_and_padding():
+    args = options("dmodel")
+    args.rollout_top_logprobs_num = 2
+    args.ci_test = True
+    samples = [episode(i, [3, 2] if i == 0 else [2]) for i in range(4)]
+    samples[0].loss_mask[0] = 0
+    for sample in samples:
+        for branch in [sample, *sample.branches]:
+            branch.rollout_topk_token_ids = np.tile(np.array([3, 6], dtype=np.int32), (branch.response_length, 1))
+            branch.rollout_topk_log_probs = np.log(np.full((branch.response_length, 2), 0.4, np.float32))
+    data = convert_episodes(args, samples)
+    assert list(data["loss_masks"][0]) == [0, 1, 1]
+    assert data["sample_weights"] == [1, 1, 2, 2, 2, 0, 0, 0]
+    for i, length in enumerate(data["response_lengths"]):
+        assert data["rollout_topk_token_ids"][i].shape == (length, 2)
+        if i >= 5:
+            assert (data["rollout_topk_token_ids"][i] == -1).all()
+            assert np.isneginf(data["rollout_topk_log_probs"][i]).all()

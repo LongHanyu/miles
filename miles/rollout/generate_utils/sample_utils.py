@@ -13,6 +13,7 @@ _OPD_STUDENT_TOP_LOGPROBS_KEY = "opd_student_top_logprobs"
 _REPLAY_FIELDS = (
     "rollout_routed_experts",
     "rollout_indexer_topk",
+    "rollout_indexer_refs",
     "rollout_sampling_mask",
 )
 
@@ -38,6 +39,8 @@ def _introduces_replay_gap(a: Sample, b: Sample) -> bool:
 
 def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
     """Merge two samples generated from sibling inference engine calls."""
+    if a.branches or b.branches or a.rollout_replay_spool is not None or b.rollout_replay_spool is not None:
+        raise ValueError("Merge individual turns before assembling branches or spooling replay data")
     a, b = deepcopy(a), deepcopy(b)
 
     def _merge_equal_value(field):
@@ -159,6 +162,10 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             epoch=_merge_equal_value("epoch"),
             rollout_id=_merge_equal_value("rollout_id"),
             prompt=b.prompt,
+            sampling_temperature=_merge_equal_value("sampling_temperature"),
+            branches=[],
+            rollout_replay_spool=None,
+            rollout_indexer_refs=b.rollout_indexer_refs,
             tokens=b.tokens,
             multimodal_inputs=_merge_equal_value("multimodal_inputs"),
             multimodal_train_inputs=_merge_equal_value("multimodal_train_inputs"),

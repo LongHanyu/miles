@@ -210,3 +210,11 @@ def test_candidate_validation_preserves_order_and_allows_repeated_padding(candid
     validate_rollout_topk_logprobs_sample(sample, 3)
     np.testing.assert_array_equal(sample.rollout_topk_token_ids, original_ids)
     np.testing.assert_array_equal(sample.rollout_topk_log_probs, original_logps)
+
+
+def test_score_centering_accepts_only_unsegmented_episode_conversion():
+    args = _args(custom_convert_samples_to_train_data_path="miles.ray.rollout.episode_conversion.convert_episodes")
+    validate_score_centering_args(args)
+    args.agent_fleet_segment_max_tokens = 4096
+    with pytest.raises(ValueError, match="unsegmented"):
+        validate_score_centering_args(args)

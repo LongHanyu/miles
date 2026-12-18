@@ -208,7 +208,7 @@ def test_compaction_requires_ordered_equivalence(layout):
     if layout == "ordered":
         assert "rollout_topk_token_ids" not in data
         assert [value.tolist() for value in data["rollout_topk_lengths"]] == [[2], [2]]
-        assert all(value.dtype == torch.int32 for value in data["rollout_topk_lengths"])
+        assert all(torch.as_tensor(value).dtype == torch.int32 for value in data["rollout_topk_lengths"])
     else:
         assert "rollout_topk_lengths" not in data
         np.testing.assert_array_equal(data["rollout_topk_token_ids"][1], second.rollout_topk_token_ids)

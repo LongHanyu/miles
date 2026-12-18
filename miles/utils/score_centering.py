@@ -27,6 +27,13 @@ def validate_score_centering_args(args: Namespace) -> None:
     )
     if args.advantage_estimator != "grpo":
         raise ValueError("Score centering currently supports --advantage-estimator grpo (group-centered rewards)")
+    converter = getattr(args, "custom_convert_samples_to_train_data_path", None)
+    if converter and converter != "miles.ray.rollout.episode_conversion.convert_episodes":
+        raise ValueError("Score centering is incompatible with --custom-convert-samples-to-train-data-path")
+    if converter and (
+        getattr(args, "agent_fleet_segment_max_tokens", 0) or getattr(args, "use_sampling_support_replay", False)
+    ):
+        raise ValueError("SC episode conversion requires unsegmented episodes without sampling support replay")
     incompatible = {
         "use_tis": "use --score-centering-is instead",
         "custom_tis_function_path": "only the built-in score-centering TIS/MIS weights are supported",
@@ -37,7 +44,6 @@ def validate_score_centering_args(args: Namespace) -> None:
         "custom_pg_loss_reducer_function_path": "use the standard token/sample reducer",
         "multi_lora": "per-sample Tinker losses bypass the score-centering loss",
         "use_opd": "distillation composition is not supported",
-        "custom_convert_samples_to_train_data_path": "custom converters skip rollout top-k logprobs validation",
     }
     for option, reason in incompatible.items():
         if getattr(args, option, None):
