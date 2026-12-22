@@ -43,6 +43,7 @@ class PolicyScoreSource(Protocol):
         non_loss_data: bool,
         max_seq_lens: list[int] | None,
         rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
+        candidate_ids: list[torch.Tensor] | None = None,
     ) -> dict[str, list[torch.Tensor]]:
         """Return response-aligned per-sample scores."""
 

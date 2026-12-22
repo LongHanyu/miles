@@ -53,8 +53,9 @@ def _config(**overrides):
     return OmegaConf.create(values)
 
 
-def test_argument_contract_accepts_initial_policy_backend():
-    validate_dmodel_args(_args())
+@pytest.mark.parametrize("loss_type", ["policy_loss", "score_centering"])
+def test_argument_contract_accepts_initial_policy_backend(loss_type):
+    validate_dmodel_args(_args(loss_type=loss_type))
 
 
 def test_argument_contract_accepts_rollout_routing_replay():
@@ -121,7 +122,7 @@ def test_argument_contract_accepts_optimizer_only_offload():
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("loss_type", "score_centering"),
+        ("loss_type", "sft_loss"),
         ("calculate_per_token_loss", True),
         ("use_critic", True),
         ("use_opd", True),

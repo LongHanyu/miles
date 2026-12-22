@@ -48,8 +48,8 @@ _UNSUPPORTED_FLAGS = (
 def validate_dmodel_args(args) -> None:
     if not args.dmodel_config:
         raise ValueError("--dmodel-config is required with --train-backend dmodel")
-    if args.loss_type != "policy_loss" or args.qkv_format != "thd" or not args.bf16 or args.fp16:
-        raise ValueError("DModel backend requires bf16, --qkv-format thd, and --loss-type policy_loss")
+    if args.loss_type not in {"policy_loss", "score_centering"} or args.qkv_format != "thd" or not args.bf16 or args.fp16:
+        raise ValueError("DModel backend requires bf16, --qkv-format thd, and --loss-type policy_loss or score_centering")
     if args.optimizer not in {"adam", "muon"}:
         raise ValueError("DModel backend requires --optimizer adam or muon")
     enabled_unsupported = [name for name in _UNSUPPORTED_FLAGS if getattr(args, name, False)]
