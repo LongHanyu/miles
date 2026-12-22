@@ -6,8 +6,10 @@ from dmodel.training.chunked_loss import ChunkedCrossEntropyOutputHead
 
 from miles.backends.dmodel_utils.policy_scores import DModelPolicyScores, install_rl_output_head
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.score_centering_loss import _candidate_log_probs, score_centering_loss_function
 from miles.backends.training_utils.parallel import ParallelState, set_parallel_state
 from miles.utils.ft_utils.process_group_utils import GroupInfo
+from tests.fast.fixtures.score_centering_fixtures import _args as sc_args
 
 
 def _rl_head(linear):
@@ -359,3 +361,53 @@ def test_dense_qwen_forward_and_projection_match_its_native_logits():
     torch.testing.assert_close(logits, expected.squeeze(0))
     logits[-1].sum().backward()
     assert model.embed_tokens.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("mode", ["none", "tis"])
+def test_dmodel_candidate_loss_and_gradients_match_dense(mode):
+    set_parallel_state(_parallel_state())
+    args = sc_args(
+        score_centering_is=mode,
+        use_kl_loss=True,
+        kl_loss_type="low_var_kl",
+        kl_loss_coef=0.001,
+        use_unbiased_kl=False,
+        observe_training_entropy=True,
+    )
+    generator = torch.Generator().manual_seed(42)
+    h = torch.randn(1, 8, 5, generator=generator, requires_grad=True)
+    head = _rl_head(torch.nn.Linear(5, 8, bias=False))
+    tokens = [torch.tensor([1, 2, 3, 4, 5]), torch.tensor([6, 7, 1])]
+    q = torch.randn(4, 8, generator=generator).log_softmax(-1)
+    values, ids = q.topk(3, dim=1)
+    labels = torch.tensor([3, 4, 5, 1])
+    batch = dict(
+        total_lengths=[5, 3], response_lengths=[3, 1], unconcat_tokens=tokens,
+        loss_masks=[torch.tensor([1, 0, 1]), torch.tensor([1])],
+        rollout_topk_token_ids=ids.split([3, 1]), rollout_topk_log_probs=values.split([3, 1]),
+        rollout_log_probs=q[torch.arange(4), labels].split([3, 1]),
+        advantages=[torch.ones(3), -torch.ones(1)], ref_log_probs=[-torch.ones(3), -torch.ones(1)],
+    )
+    mask = torch.cat(batch["loss_masks"])
+    outputs = []
+    for source in (h @ head.weight.T, DModelPolicyScores(h, head, chunk_tokens=2)):
+        loss, metrics = score_centering_loss_function(args, batch, source, lambda x: (x * mask).sum())
+        outputs.append((loss, metrics, torch.autograd.grad(loss, (h, head.weight))))
+    torch.testing.assert_close(*outputs, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_score_centering_uses_local_candidate_rows(rank):
+    set_parallel_state(_cp_parallel_state(rank))
+    head = _rl_head(torch.nn.Linear(4, 8, bias=False))
+    hidden = torch.randn(1, 4, 4)
+    batch = dict(
+        total_lengths=[8],
+        response_lengths=[4],
+        unconcat_tokens=[torch.arange(8)],
+        rollout_topk_token_ids=[torch.arange(4, dtype=torch.int32).reshape(-1, 1)],
+    )
+    args = sc_args()
+    dense = _candidate_log_probs(args, batch, hidden @ head.weight.T)
+    source = DModelPolicyScores(hidden, head, chunk_tokens=2)
+    torch.testing.assert_close(_candidate_log_probs(args, batch, source), dense)

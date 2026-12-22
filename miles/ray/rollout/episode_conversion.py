@@ -5,6 +5,8 @@ from copy import copy
 from dataclasses import replace
 from math import ceil
 
+import numpy as np
+
 from miles.ray.rollout.train_data_conversion import build_train_data, post_process_rewards
 from miles.utils.types import WeightVersionsPerCall
 
@@ -21,7 +23,8 @@ def _windows(branch, width: int):
         first = branch.loss_mask.index(1)
         sample = copy(branch)
         sample.branches = []
-        if first:
+        # Keep the response coordinates of every candidate row, including masked tool text.
+        if first and branch.rollout_topk_token_ids is None:
             sample.loss_mask = branch.loss_mask[first:]
             sample.rollout_log_probs = branch.rollout_log_probs[first:]
             sample.response_length -= first
@@ -127,6 +130,9 @@ def convert_episodes(args, samples):
         padding.index = -1
         padding.remove_sample = True
         padding.weight_versions = []
+        if k := args.rollout_top_logprobs_num:
+            padding.rollout_topk_token_ids = np.full((1, k), -1, dtype=np.int32)
+            padding.rollout_topk_log_probs = np.full((1, k), -np.inf, dtype=np.float32)
         for name in REPLAY_FIELDS:
             if (value := getattr(padding, name)) is not None:
                 setattr(padding, name, value[:1].copy())

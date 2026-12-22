@@ -60,8 +60,13 @@ class TestMergeSamples:
             status=Sample.Status.TRUNCATED,
         )
 
+        a.epoch = b.epoch = 3
+        b.turn_advantage_offsets = [0.2, 0.1, -0.1]
         merged = _merge_sample_pair(a, b, mock_tokenizer)
 
+        assert merged.epoch == 3
+        assert merged.branches == []
+        assert merged.turn_advantage_offsets == [0.0] * 5 + b.turn_advantage_offsets
         assert merged.tokens == b.tokens
         assert merged.response_length == 3 + 2 + 3
         assert merged.loss_mask == [1, 1, 1, 0, 0, 1, 1, 1]

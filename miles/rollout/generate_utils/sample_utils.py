@@ -38,6 +38,8 @@ def _introduces_replay_gap(a: Sample, b: Sample) -> bool:
 
 def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
     """Merge two samples generated from sibling inference engine calls."""
+    if a.branches or b.branches:
+        raise ValueError("Merge individual turns before assembling episode branches")
     a, b = deepcopy(a), deepcopy(b)
 
     def _merge_equal_value(field):
@@ -157,6 +159,8 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             group_index=_merge_equal_value("group_index"),
             index=_merge_equal_value("index"),
             rollout_id=_merge_equal_value("rollout_id"),
+            epoch=_merge_equal_value("epoch"),
+            branches=[],
             prompt=b.prompt,
             tokens=b.tokens,
             multimodal_inputs=_merge_equal_value("multimodal_inputs"),
@@ -166,6 +170,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             label=_merge_equal_value("label"),
             reward=_merge_equal_value("reward"),
             loss_mask=a.loss_mask + [0] * obs_len + b.loss_mask,
+            turn_advantage_offsets=_merge_optional_per_token("turn_advantage_offsets"),
             weight_versions=a.weight_versions + b.weight_versions,
             rollout_log_probs=a.rollout_log_probs + [0.0] * obs_len + b.rollout_log_probs,
             rollout_topk_token_ids=merge_rollout_topk_logprobs_field(a, b, "rollout_topk_token_ids", obs_len),

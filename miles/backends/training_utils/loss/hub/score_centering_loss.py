@@ -11,7 +11,7 @@ from miles.backends.training_utils.data.context_parallel import (
     get_local_response_loss_masks,
     slice_log_prob_with_cp,
 )
-from miles.backends.training_utils.loss.hub.logit_processors import _iter_response_chunks
+from miles.backends.training_utils.loss.hub.logit_processors import PolicyScoreSource, _iter_response_chunks
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.score_centering import (
     ScoreCenteringInputs,
@@ -36,7 +36,26 @@ def _candidate_ids(batch: RolloutBatch, sample: int, indices: torch.Tensor) -> t
     return ids
 
 
-def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, list[torch.Tensor]]:
+def _candidate_log_probs(
+    args: Namespace, batch: RolloutBatch, logits: torch.Tensor | PolicyScoreSource
+) -> dict[str, list[torch.Tensor]]:
+    if isinstance(logits, PolicyScoreSource):
+        result = logits.get_log_probs_and_entropy(
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            with_entropy=args.entropy_coef != 0 or args.observe_training_entropy,
+            entropy_requires_grad=args.entropy_coef != 0,
+            non_loss_data=False,
+            max_seq_lens=batch.get("max_seq_lens"),
+            rollout_sampling_mask=None,
+            candidate_ids=[torch.as_tensor(ids) for ids in batch["rollout_topk_token_ids"]],
+        )
+        if args.use_kl_loss:
+            result["kl_log_probs"] = [row[:, 0] for row in result["selected"]]
+        return result
+
     parallel = get_parallel_state()
     result = {"selected": []}
     if args.use_kl_loss:
@@ -174,7 +193,7 @@ def _state_kl(
 def score_centering_loss_function(
     args: Namespace,
     batch: RolloutBatch,
-    logits: torch.Tensor,
+    logits: torch.Tensor | PolicyScoreSource,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     probabilities = _candidate_log_probs(args, batch, logits)
