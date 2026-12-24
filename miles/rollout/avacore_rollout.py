@@ -431,8 +431,13 @@ def _with_sampling_metadata(args: Namespace, sample: Sample, segments, messages)
         if segment.is_generated:
             meta = next(messages).metadata
             if args.loss_type == "score_centering" and not support:
-                if not isinstance(meta.get("output_top_logprobs"), dict):
-                    raise ValueError("SC requires binary output_top_logprobs; update the server and client")
+                rows = meta.get("output_top_logprobs")
+                if not isinstance(rows, dict) and not (
+                    isinstance(rows, list)
+                    and len(rows) == len(segment.tokens)
+                    and all(isinstance(row, list) and len(row) == k for row in rows)
+                ):
+                    raise ValueError("SC requires complete candidate rows for every generated token")
             if meta.get("sampler_logprobs") != contract:
                 raise ValueError("AvaCore sampler logprobs contract missing or mismatched; update the policy client")
             log_probs.extend(

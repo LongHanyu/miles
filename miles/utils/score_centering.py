@@ -28,9 +28,10 @@ def validate_score_centering_args(args: Namespace) -> None:
     if converter and converter != "miles.ray.rollout.episode_conversion.convert_episodes":
         raise ValueError("Score centering is incompatible with --custom-convert-samples-to-train-data-path")
     if converter and (
-        getattr(args, "agent_fleet_segment_max_tokens", 0) or getattr(args, "use_sampling_support_replay", False)
+        getattr(args, "use_sampling_support_replay", False)
+        or (getattr(args, "agent_fleet_segment_max_tokens", 0) and args.rollout_sampling_logprobs_mode != "selected")
     ):
-        raise ValueError("SC episode conversion requires unsegmented episodes without sampling support replay")
+        raise ValueError("Windowed SC requires selected logprobs without sampling support replay")
     incompatible = {
         "use_tis": "use --score-centering-is instead",
         "custom_tis_function_path": "only the built-in score-centering TIS/MIS weights are supported",

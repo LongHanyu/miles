@@ -212,9 +212,47 @@ def test_candidate_validation_preserves_order_and_allows_repeated_padding(candid
     np.testing.assert_array_equal(sample.rollout_topk_log_probs, original_logps)
 
 
-def test_score_centering_accepts_only_unsegmented_episode_conversion():
+def test_score_centering_accepts_selected_logprobs_in_episode_windows():
     args = _args(custom_convert_samples_to_train_data_path="miles.ray.rollout.episode_conversion.convert_episodes")
     validate_score_centering_args(args)
     args.agent_fleet_segment_max_tokens = 4096
-    with pytest.raises(ValueError, match="unsegmented"):
+    validate_score_centering_args(args)
+    args.rollout_sampling_logprobs_mode = "support"
+    with pytest.raises(ValueError, match="selected"):
         validate_score_centering_args(args)
+    args.rollout_sampling_logprobs_mode = "selected"
+    args.use_sampling_support_replay = True
+    with pytest.raises(ValueError, match="support replay"):
+        validate_score_centering_args(args)
+
+
+def test_candidate_windows_follow_supervised_response_positions():
+    from miles.ray.rollout.episode_conversion import _windows
+
+    sample = _turn([0], [2, 3, 4, 5], [0.5, 0.25, 0.5, 0.25])
+    sample.loss_mask = [1, 1, 0, 1]
+    windows = list(_windows(sample, 3))
+    assert [part.response_length for part in windows] == [2, 1]
+    for field in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+        expected = getattr(sample, field)[[0, 1, 3]]
+        np.testing.assert_array_equal(np.concatenate([getattr(w, field) for w in windows]), expected)
+
+
+def test_avacore_selected_candidates_require_every_row_and_rank():
+    from types import SimpleNamespace
+
+    pytest.importorskip("ava_core")
+    from miles.rollout.avacore_rollout import _with_sampling_metadata
+
+    segment = SimpleNamespace(is_generated=True, tokens=[2, 3], log_probs=np.log([0.5, 0.25]).tolist())
+    row = [[-0.69, 2], [-1.39, 3], [-1.39, 4]]
+    meta = {"sampler_logprobs": dict(count=3, temperature=0.7, top_p=1.0, top_k=-1, mode="selected")}
+
+    def attach(rows):
+        message = SimpleNamespace(metadata=dict(meta, output_top_logprobs=rows))
+        return _with_sampling_metadata(_args(), Sample(), [None, segment], [message])
+
+    np.testing.assert_array_equal(attach([row, row]).rollout_topk_token_ids, [[2, 3, 4], [2, 3, 4]])
+    for rows in ([row], [row, row[:2]], [row, None]):
+        with pytest.raises(ValueError, match="complete candidate"):
+            attach(rows)
