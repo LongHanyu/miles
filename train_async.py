@@ -72,6 +72,7 @@ async def train(args, *, disposer: Disposer):
         # Sync the last generation
         if rollout_data_next_future is not None:
             rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
@@ -94,6 +95,8 @@ async def train(args, *, disposer: Disposer):
         else:
             await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
+        # Ray keeps the batch pinned while the driver still holds its references.
+        rollout_data_curr_ref = None
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_run_periodic_action(
@@ -108,9 +111,9 @@ async def train(args, *, disposer: Disposer):
                 os.remove(args.save_trigger_sentinel)
 
         if weight_update_due:
-            if not args.fully_async:
+            if not args.fully_async and rollout_data_next_future is not None:
                 # sync generate before update weights to prevent update weight in the middle of generation
-                rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
+                rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if defer_next_drain:
