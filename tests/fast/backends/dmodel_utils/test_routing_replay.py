@@ -1,6 +1,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from dmodel.models.deepseek_v4_flash.model import DeepSeekV4FlashRouter
@@ -91,6 +92,42 @@ def test_replay_alignment_matches_packed_token_ownership(monkeypatch, ulysses, r
         context_layout=layout,
     )
     assert packed.flatten().tolist() == expected
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.uint8])
+def test_cp_replay_packs_only_local_rows_from_read_only_records(dtype):
+    samples = [torch.arange(n) for n in (1, 13, 7)]
+    records = [np.arange((len(s) - 1) * 3, dtype=dtype).reshape(-1, 3, 1) for s in samples]
+    full = torch.full((32, 2, 1), -1, dtype=torch.int32)
+    for offset, record in zip((0, 1, 14), records, strict=True):
+        record.flags.writeable = False
+        full[offset : offset + len(record)] = torch.from_numpy(record[:, (0, 2)])
+    for rank in range(8):
+        layout = ContextShardLayout(32, 1, 8, 0, rank)
+        local = pack_router_indices(
+            records,
+            samples,
+            local_tokens=4,
+            num_layers=3,
+            top_k=1,
+            num_experts=64,
+            context_layout=layout,
+            layer_ids=(0, 2),
+        )
+        assert torch.equal(local, layout.shard(full, sequence_dim=0))
+        assert local.untyped_storage().nbytes() == local.numel() * local.element_size()
+
+
+def test_byte_routes_keep_distinct_expert_and_padding_ids(single_cp):
+    packed = pack_router_indices(
+        [np.array([[[255]]], dtype=np.uint8)],
+        [torch.arange(2)],
+        local_tokens=2,
+        num_layers=1,
+        top_k=1,
+        num_experts=256,
+    )
+    assert packed.flatten().tolist() == [255, -1]
 
 
 def test_out_of_range_expert_is_rejected(router_policy):

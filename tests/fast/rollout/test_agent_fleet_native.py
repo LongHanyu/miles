@@ -177,6 +177,27 @@ def test_filled_checks_each_routed_expert_span(case):
     np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
 
 
+@pytest.mark.parametrize(
+    "backend,store,value,dtype",
+    [
+        ("dmodel", "ray", 255, np.uint8),
+        ("dmodel", "ray", 256, np.int32),
+        ("dmodel", "ray", -1, np.int32),
+        ("megatron", "ray", 255, np.int32),
+        ("dmodel", "mooncake", 255, np.int32),
+    ],
+)
+def test_replay_transport_only_compacts_lossless_dmodel_ray_ids(backend, store, value, dtype):
+    args = replay_args()
+    args.train_backend, args.object_store_backend = backend, store
+    branch, _ = native_traces()
+    rows = np.arange(12, dtype="<i4").reshape(3, 2, 2)
+    rows[0, 0, 0] = value
+    (sample,) = filled(args, Sample(index=1), routed_turn(branch.prev, rows), 1.0)
+    assert sample.rollout_routed_experts.dtype == dtype
+    np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
+
+
 def test_changed_routing_preserves_old_and_new_losses_and_episode_weight():
     args = replay_args()
     branch, _ = native_traces()

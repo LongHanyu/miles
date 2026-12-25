@@ -230,6 +230,22 @@ class TestLoadBalancing:
         assert selected == "http://w2:8000"
         assert router.worker_request_counts["http://w2:8000"] == 3
 
+    def test_followup_uses_its_healthy_worker_until_eviction(self, router_factory, monkeypatch):
+        monkeypatch.setattr(router_module, "_MAX_AFFINITY_KEYS", 2)
+        router = router_factory()
+        router.worker_request_counts = {"a": 0, "b": 1}
+        assert router._use_url("first") == "a"
+        router.worker_request_counts["a"] = 9
+        assert router._use_url("second") == "b"
+        assert router._use_url("first") == "a"
+        assert router._use_url("third") == "b"
+        assert list(router._affinity) == ["first", "third"]
+        router.dead_workers.add("a")
+        assert router._use_url("first") == "b"
+        router.dead_workers.clear()
+        del router.worker_request_counts["b"]
+        assert router._use_url("first") == "a"
+
     def test_use_url_excludes_dead_workers(self, router_factory):
         router = router_factory()
         router.worker_request_counts = {"http://w1:8000": 5, "http://w2:8000": 1, "http://w3:8000": 3}
@@ -501,6 +517,22 @@ class TestStaleHealthResults:
 
 
 class TestProxyIntegration:
+    @pytest.mark.parametrize("path, status", [("generate", 200), ("generate", 429), ("health", 200)])
+    def test_only_successful_generation_preserves_json_bytes(self, router_factory, path, status):
+        raw = b'{ "score": 1.200e-03 }'
+        passthrough = path == "generate" and status == 200
+        headers = {"content-type": "application/json", "content-length": "99", "x-policy-version": "3"}
+        if passthrough:
+            headers["content-encoding"] = "gzip"  # HTTPX has already decoded the body.
+        response = router_factory().build_proxy_response(
+            {"response_body": raw, "status_code": status, "headers": headers}, path=path
+        )
+        assert response.body == (raw if passthrough else b'{"score":0.0012}')
+        assert response.status_code == status
+        assert response.headers["x-policy-version"] == "3"
+        assert "content-encoding" not in response.headers
+        assert int(response.headers["content-length"]) == len(response.body)
+
     def test_proxy_forwards_request(self, router_env: RouterEnv, mock_worker: MockSGLangServer):
         requests.post(f"{router_env.url}/add_worker", params={"url": mock_worker.url}, timeout=5.0).raise_for_status()
 

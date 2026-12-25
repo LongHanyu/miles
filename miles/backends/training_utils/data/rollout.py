@@ -14,7 +14,7 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.ray_utils import Box
-from miles.utils.routed_experts import resolve_routed_experts
+from miles.utils.routed_experts import resolve_routed_experts, uses_shared_replay
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.types import RolloutBatch
 
@@ -111,12 +111,15 @@ def get_rollout_data(
                 )
             ]
     if "rollout_routed_experts" in rollout_data:
-        rollout_data["rollout_routed_experts"] = [
-            _copied_numpy_tensor(
-                resolve_routed_experts(r, len(tokens) - 1, args.num_layers, args.moe_router_topk)
-            )
+        # DModel packs from read-only Ray buffers while store_get_result is alive.
+        # CP ownership is defined by the final microbatch, not individual documents.
+        records = [
+            resolve_routed_experts(r, len(tokens) - 1, args.num_layers, args.moe_router_topk)
             for r, tokens in zip(rollout_data["rollout_routed_experts"], rollout_data["tokens"], strict=True)
         ]
+        rollout_data["rollout_routed_experts"] = (
+            records if uses_shared_replay(args) else [_copied_numpy_tensor(r) for r in records]
+        )
     if "rollout_indexer_topk" in rollout_data:
         rollout_data["rollout_indexer_topk"] = [
             _copied_numpy_tensor(r) for r in rollout_data["rollout_indexer_topk"]

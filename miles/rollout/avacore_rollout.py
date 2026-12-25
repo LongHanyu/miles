@@ -10,6 +10,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from ava_core.config import interpolated, launch_converter
 from ava_core.core import Schema, Trace
 from ava_core.core.trace import iter_trace_nodes
@@ -32,6 +33,7 @@ from miles.rollout.generate_utils.rollout_topk_logprobs import (
 )
 from miles.rollout.generate_utils.sampling_mask import append_forced_sampling_tokens, append_sampling_metadata
 from miles.utils.lifecycle import TrajectoryLifecycle
+from miles.utils.routed_experts import uses_shared_replay
 from miles.utils.types import Sample, WeightVersionsPerCall
 
 __all__ = ["AvaCoreRollout", "generate"]
@@ -336,6 +338,15 @@ def filled(
             args, copy.deepcopy(sample), tip, reward, owned=claimed, turn_scores=turn_scores, evaluation=evaluation
         )
         if experts is not None:
+            # Narrow only validated IDs. Preserve sentinels and wider expert tables.
+            if (
+                uses_shared_replay(args)
+                and experts.dtype == np.int32
+                and experts.size
+                and experts.min() >= 0
+                and experts.max() <= 255
+            ):
+                experts = experts.astype(np.uint8)
             result.rollout_routed_experts = experts
         samples.append(result)
         claimed.update(node for node in tip.prefixes if node.generated)
