@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sys
+from collections import OrderedDict
 
 import httpx
 import setproctitle
@@ -15,6 +16,7 @@ from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.workers.argv_utils import parse_config_argv
 
 logger = logging.getLogger(__name__)
+_MAX_AFFINITY_KEYS = 8192
 
 
 def run_router(config: MilesRouterConfig):
@@ -44,6 +46,7 @@ class MilesRouter:
 
         # URL -> Active Request Count (load state)
         self.worker_request_counts: dict[str, int] = {}
+        self._affinity: OrderedDict[str, str] = OrderedDict()
         # URL -> Consecutive Failures
         self.worker_failure_counts: dict[str, int] = {}
         # Quarantined workers excluded from routing pool
@@ -136,9 +139,6 @@ class MilesRouter:
         headers: dict | None = None,
     ) -> dict:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers."""
-        worker_url = self._use_url()
-        url = f"{worker_url}/{path}"
-
         if body is None:
             body = await request.body()
         if headers is None:
@@ -146,6 +146,9 @@ class MilesRouter:
         if body is not None:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
 
+        key = request.headers.get("x-smg-routing-key") if path == "generate" else None
+        worker_url = self._use_url(key)
+        url = f"{worker_url}/{path}"
         try:
             response = await self.client.request(request.method, url, content=body, headers=headers)
             content = await response.aread()
@@ -229,10 +232,12 @@ class MilesRouter:
         """List all registered workers"""
         return {"urls": list(self.worker_request_counts.keys())}
 
-    def _use_url(self):
-        """Select worker URL with minimal active requests."""
-
-        if not self.dead_workers:
+    def _use_url(self, key: str | None = None):
+        """Load balance new sessions and reuse healthy workers for later turns."""
+        previous = self._affinity.pop(key, None) if key else None
+        if previous in self.worker_request_counts and previous not in self.dead_workers:
+            url = previous
+        elif not self.dead_workers:
             # Healthy path: select from all workers
             url = min(self.worker_request_counts, key=self.worker_request_counts.get)
         else:
@@ -243,6 +248,10 @@ class MilesRouter:
             except ValueError:
                 raise RuntimeError("No healthy workers available in the pool") from None
 
+        if key:
+            self._affinity[key] = url
+            if len(self._affinity) > _MAX_AFFINITY_KEYS:
+                self._affinity.popitem(last=False)
         self.worker_request_counts[url] += 1
         return url
 

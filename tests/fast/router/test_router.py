@@ -230,6 +230,22 @@ class TestLoadBalancing:
         assert selected == "http://w2:8000"
         assert router.worker_request_counts["http://w2:8000"] == 3
 
+    def test_followup_uses_its_healthy_worker_until_eviction(self, router_factory, monkeypatch):
+        monkeypatch.setattr(router_module, "_MAX_AFFINITY_KEYS", 2)
+        router = router_factory()
+        router.worker_request_counts = {"a": 0, "b": 1}
+        assert router._use_url("first") == "a"
+        router.worker_request_counts["a"] = 9
+        assert router._use_url("second") == "b"
+        assert router._use_url("first") == "a"
+        assert router._use_url("third") == "b"
+        assert list(router._affinity) == ["first", "third"]
+        router.dead_workers.add("a")
+        assert router._use_url("first") == "b"
+        router.dead_workers.clear()
+        del router.worker_request_counts["b"]
+        assert router._use_url("first") == "a"
+
     def test_use_url_excludes_dead_workers(self, router_factory):
         router = router_factory()
         router.worker_request_counts = {"http://w1:8000": 5, "http://w2:8000": 1, "http://w3:8000": 3}
