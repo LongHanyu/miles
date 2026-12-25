@@ -1,7 +1,13 @@
+from argparse import Namespace
 from typing import Any
 
 import numpy as np
 import pybase64
+
+
+def uses_shared_replay(args: Namespace) -> bool:
+    """DModel can pack directly from the read-only Ray object store."""
+    return getattr(args, "train_backend", None) == "dmodel" and getattr(args, "object_store_backend", None) == "ray"
 
 
 def is_boxed_ray_ref(value: Any) -> bool:
