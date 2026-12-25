@@ -94,9 +94,10 @@ def test_replay_alignment_matches_packed_token_ownership(monkeypatch, ulysses, r
     assert packed.flatten().tolist() == expected
 
 
-def test_cp_replay_packs_only_local_rows_from_read_only_records():
+@pytest.mark.parametrize("dtype", [np.int32, np.uint8])
+def test_cp_replay_packs_only_local_rows_from_read_only_records(dtype):
     samples = [torch.arange(n) for n in (1, 13, 7)]
-    records = [np.arange((len(s) - 1) * 3, dtype=np.int32).reshape(-1, 3, 1) for s in samples]
+    records = [np.arange((len(s) - 1) * 3, dtype=dtype).reshape(-1, 3, 1) for s in samples]
     full = torch.full((32, 2, 1), -1, dtype=torch.int32)
     for offset, record in zip((0, 1, 14), records, strict=True):
         record.flags.writeable = False
@@ -115,6 +116,18 @@ def test_cp_replay_packs_only_local_rows_from_read_only_records():
         )
         assert torch.equal(local, layout.shard(full, sequence_dim=0))
         assert local.untyped_storage().nbytes() == local.numel() * local.element_size()
+
+
+def test_byte_routes_keep_distinct_expert_and_padding_ids(single_cp):
+    packed = pack_router_indices(
+        [np.array([[[255]]], dtype=np.uint8)],
+        [torch.arange(2)],
+        local_tokens=2,
+        num_layers=1,
+        top_k=1,
+        num_experts=256,
+    )
+    assert packed.flatten().tolist() == [255, -1]
 
 
 def test_out_of_range_expert_is_rejected(router_policy):

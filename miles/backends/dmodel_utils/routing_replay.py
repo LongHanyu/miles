@@ -36,7 +36,7 @@ def pack_router_indices(
     offset = 0
     for record, sample in zip(records, samples, strict=True):
         want = (sample.numel() - 1, num_layers, top_k)
-        if tuple(record.shape) != want or record.dtype not in (torch.int32, torch.int64, np.int32, np.int64):
+        if tuple(record.shape) != want or record.dtype not in (torch.int32, torch.int64, np.int32, np.int64, np.uint8):
             raise ValueError(f"Expected integer rollout expert IDs of shape {want}, got {record.shape} {record.dtype}")
         if positions is not None:
             # Exclude the last token of each document. Gather only this rank's rows
@@ -52,7 +52,9 @@ def pack_router_indices(
             packed[start:end] = record.cpu().numpy() if isinstance(record, torch.Tensor) else record
         else:
             if isinstance(record, np.ndarray):
-                record = torch.from_numpy(record.copy())
+                # Widen byte IDs before padding with the signed -1 sentinel.
+                dtype = np.int32 if record.dtype == np.uint8 else record.dtype
+                record = torch.from_numpy(record.astype(dtype, copy=True))
             parts.append(slice_with_cp(F.pad(record, (0, 0, 0, 0, 0, 1), value=-1), -1))
 
     if positions is not None:
