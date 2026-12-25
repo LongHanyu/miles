@@ -501,6 +501,22 @@ class TestStaleHealthResults:
 
 
 class TestProxyIntegration:
+    @pytest.mark.parametrize("path, status", [("generate", 200), ("generate", 429), ("health", 200)])
+    def test_only_successful_generation_preserves_json_bytes(self, router_factory, path, status):
+        raw = b'{ "score": 1.200e-03 }'
+        passthrough = path == "generate" and status == 200
+        headers = {"content-type": "application/json", "content-length": "99", "x-policy-version": "3"}
+        if passthrough:
+            headers["content-encoding"] = "gzip"  # HTTPX has already decoded the body.
+        response = router_factory().build_proxy_response(
+            {"response_body": raw, "status_code": status, "headers": headers}, path=path
+        )
+        assert response.body == (raw if passthrough else b'{"score":0.0012}')
+        assert response.status_code == status
+        assert response.headers["x-policy-version"] == "3"
+        assert "content-encoding" not in response.headers
+        assert int(response.headers["content-length"]) == len(response.body)
+
     def test_proxy_forwards_request(self, router_env: RouterEnv, mock_worker: MockSGLangServer):
         requests.post(f"{router_env.url}/add_worker", params={"url": mock_worker.url}, timeout=5.0).raise_for_status()
 

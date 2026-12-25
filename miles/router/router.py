@@ -126,7 +126,7 @@ class MilesRouter:
     async def proxy(self, request: Request, path: str):
         """Proxy all other requests to the SGLang router"""
         result = await self.do_proxy(request, path)
-        return self.build_proxy_response(result)
+        return self.build_proxy_response(result, path=path)
 
     async def do_proxy(
         self,
@@ -158,7 +158,7 @@ class MilesRouter:
         finally:
             self._finish_url(worker_url)
 
-    def build_proxy_response(self, result: dict) -> Response:
+    def build_proxy_response(self, result: dict, *, path: str = "") -> Response:
         """Build HTTP response from proxy result."""
         content = result["response_body"]
         status_code = result["status_code"]
@@ -168,6 +168,10 @@ class MilesRouter:
             for k, v in headers.items()
             if k.lower() not in ("content-length", "transfer-encoding", "server", "date")
         }
+        if path == "generate" and status_code == 200:
+            # HTTPX already decoded the body. Preserve the original JSON bytes.
+            headers.pop("content-encoding", None)
+            return Response(content=content, status_code=status_code, headers=headers)
         content_type = headers.get("content-type", "")
         try:
             data = json.loads(content)
