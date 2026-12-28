@@ -69,9 +69,8 @@ async def train(args, *, disposer: Disposer):
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
-        # Sync the last generation
-        if rollout_data_next_future is not None:
-            rollout_data_curr_ref = await rollout_data_next_future
+        rollout_data_curr_ref = await rollout_data_next_future
+        rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
@@ -94,6 +93,7 @@ async def train(args, *, disposer: Disposer):
         else:
             await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
+        del rollout_data_curr_ref  # Release the driver's Ray references before saving or publishing.
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         if external_save or should_run_periodic_action(
@@ -108,10 +108,9 @@ async def train(args, *, disposer: Disposer):
                 os.remove(args.save_trigger_sentinel)
 
         if weight_update_due:
-            if not args.fully_async:
-                # sync generate before update weights to prevent update weight in the middle of generation
-                rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
-                rollout_data_next_future = None
+            if not args.fully_async and rollout_data_next_future is not None:
+                # Wait before publishing. The next iteration consumes the completed task.
+                await rollout_data_next_future
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if defer_next_drain:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))

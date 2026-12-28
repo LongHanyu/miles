@@ -393,3 +393,14 @@ def test_state_kl_helper_matches_head_plus_tail_kl() -> None:
     torch.testing.assert_close(actual, torch.tensor([0.0, 0.7 * math.log(8.0)]), atol=1e-5, rtol=1e-5)
     # Inactive tokens always report 0.0 KL.
     torch.testing.assert_close(_state_kl(p_head, q_head, head_mask, torch.tensor([True, False])), torch.zeros(2))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_empty_shard_matches_nonempty_score_and_entropy_dtype(dtype):
+    logits = torch.zeros(1, 4, dtype=dtype, requires_grad=True)
+    ids = torch.tensor([[0, 1]])
+    full = selected_log_probs_and_entropy(logits, ids, with_entropy=True)
+    empty = selected_log_probs_and_entropy(logits[:0], ids[:0], with_entropy=True)
+    assert [x.dtype for x in empty] == [x.dtype for x in full]
+    sum(x.sum() for x in empty).backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))

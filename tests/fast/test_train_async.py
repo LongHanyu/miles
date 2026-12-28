@@ -1,4 +1,5 @@
 import asyncio
+import weakref
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from miles.ray import placement_group as placement_group_mod
 from miles.ray import wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
+from miles.utils.data import RolloutDataPack
 
 
 def _make_args(**overrides: Any) -> SimpleNamespace:
@@ -170,6 +172,23 @@ class TestPipelinedGeneration:
 
         assert events.index("generate_start:1") < events.index("actor_train:0")
         assert events.index("generate_done:1") < events.index("update_weights:0")
+        assert components.actor_model.trained == [0, 1]
+
+    @pytest.mark.parametrize("fully_async", [False, True])
+    async def test_published_step_releases_its_batch(self, monkeypatch, fully_async):
+        args = _make_args(fully_async=fully_async, num_rollout=2)
+        components = _install_driver_fakes(monkeypatch, args, [])
+        packs = components.rollout_executor.generation_packs
+        packs.extend([RolloutDataPack(), RolloutDataPack()])
+        refs = [weakref.ref(pack) for pack in packs]
+
+        async def publish(*args, rollout_id=None):
+            if rollout_id is not None:
+                await asyncio.sleep(0)  # Let callbacks on the completed task return.
+                assert refs[rollout_id]() is None
+
+        monkeypatch.setattr(train_async_driver, "update_weights", publish)
+        await with_disposer(train_async_driver.train, args)
         assert components.actor_model.trained == [0, 1]
 
     async def test_fully_async_next_drain_starts_after_weight_publication(self, monkeypatch: pytest.MonkeyPatch):
