@@ -4,8 +4,11 @@ import logging
 import os
 from argparse import Namespace
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
+from contextvars import copy_context
 from dataclasses import replace
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -38,6 +41,7 @@ from miles.utils.types import Sample, WeightVersionsPerCall
 __all__ = ["AvaCoreRollout", "generate"]
 
 logger = logging.getLogger(__name__)
+_CONVERSION_WORKERS = 4
 
 
 class AvaCoreRollout:
@@ -66,6 +70,11 @@ class AvaCoreRollout:
         self.recording = interpolated(self.config["record"]) if "record" in self.config else None
         self.run: asyncio.Task[Run] | None = None
         self.stack = AsyncExitStack()
+        # Leave the default executor available for rendering the next model request.
+        self._conversions = self.stack.enter_context(
+            ThreadPoolExecutor(max_workers=_CONVERSION_WORKERS, thread_name_prefix="rollout-convert")
+        )
+        self._slots = asyncio.Semaphore(_CONVERSION_WORKERS)
         self.writes: set[asyncio.Task[None]] = set()
         self.failed_writes = 0
 
@@ -196,13 +205,14 @@ class AvaCoreRollout:
             turn_scores = await asyncio.to_thread(resolve_turn_scores, traces, reward.metadata["audit"])
         owned: set[Trace] = set()
         samples = []
+        loop = asyncio.get_running_loop()
         for trace in conversation_tips(traces):
             generated = {node for node in trace.prefixes if node.generated}
             if any(not node.segments for node in generated):
                 raise ValueError("Training requires token-level segments for every generated turn")
             if generated - owned:
-                samples.append(
-                    await asyncio.to_thread(
+                async with self._slots:
+                    convert = partial(
                         filled,
                         self.args,
                         copy.deepcopy(sample),
@@ -212,7 +222,7 @@ class AvaCoreRollout:
                         turn_scores=turn_scores,
                         evaluation=evaluation,
                     )
-                )
+                    samples.append(await loop.run_in_executor(self._conversions, copy_context().run, convert))
             owned.update(generated)
         if not samples:
             raise ValueError("AvaCore rollout contains no generated training tokens")
