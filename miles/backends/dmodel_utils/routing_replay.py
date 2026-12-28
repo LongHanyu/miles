@@ -3,15 +3,15 @@
 from contextlib import contextmanager
 from functools import wraps
 
+import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
 from miles.backends.training_utils.data.context_parallel import slice_with_cp
 
 
 def pack_router_indices(
-    records: list[torch.Tensor],
+    records: list[torch.Tensor | np.ndarray],
     samples: list[torch.Tensor],
     *,
     local_tokens: int,
@@ -22,36 +22,44 @@ def pack_router_indices(
     layer_ids: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Use the same token ownership as the DModel input, including CP and packing padding."""
-    parts = []
+    layers = num_layers if layer_ids is None else len(layer_ids)
+    packed = np.full((local_tokens, layers, top_k), -1, dtype=np.int32)
+    positions = None
+    limit = local_tokens
+    if context_layout is not None:
+        limit = context_layout.global_sequence_length
+        positions = context_layout.local_positions(torch.device("cpu")).numpy()
+        if len(positions) != local_tokens:
+            raise ValueError(f"DModel token count {local_tokens} does not match routed expert rows {len(positions)}")
+
+    offset = 0
     for record, sample in zip(records, samples, strict=True):
         want = (sample.numel() - 1, num_layers, top_k)
-        if tuple(record.shape) != want or record.dtype not in (torch.int32, torch.int64):
+        if tuple(record.shape) != want or record.dtype not in (torch.int32, torch.int64, np.int32, np.int64):
             raise ValueError(f"Expected integer rollout expert IDs of shape {want}, got {record.shape} {record.dtype}")
-        if layer_ids is not None:
-            # Dense layers have no expert selections in the rollout capture.
-            record = record[:, layer_ids]
-        if record.numel() and ((record < 0).any() or (record >= num_experts).any()):
-            raise ValueError(f"Rollout expert IDs must be in [0, {num_experts})")
-        # The final input token has no corresponding prediction row in rollout data.
-        parts.append(F.pad(record, (0, 0, 0, 0, 0, 1), value=-1))
+        # Select indices before reading any routes. Document ends and padding stay at -1.
+        if positions is not None:
+            # Ulysses shards the entire pack in sorted zigzag order.
+            start, end = positions.searchsorted([offset, offset + len(record)])
+            src, dst = positions[start:end] - offset, slice(start, end)
+            offset += sample.numel()
+        else:
+            # Regular CP shards each document independently.
+            rows = slice_with_cp(torch.arange(sample.numel(), device="cpu"), -1).numpy()
+            valid = np.flatnonzero((rows >= 0) & (rows < len(record)))
+            src, dst = rows[valid], offset + valid
+            offset += len(rows)
 
-    if context_layout is None:
-        packed = torch.cat([slice_with_cp(part, -1) for part in parts])
-        packed_length = local_tokens
-    else:
-        # Ulysses uses a single zigzag shard of the whole pack, not slices per document.
-        packed = torch.cat(parts)
-        packed_length = context_layout.global_sequence_length
-    tail = packed_length - packed.shape[0]
-    if tail < 0:
-        raise ValueError(f"Rollout expert IDs exceed DModel packed length: {packed.shape[0]} > {packed_length}")
-    if tail:
-        packed = F.pad(packed, (0, 0, 0, 0, 0, tail), value=-1)
-    if context_layout is not None:
-        packed = context_layout.shard(packed, sequence_dim=0)
-    if packed.shape[0] != local_tokens:
-        raise ValueError(f"DModel token count {local_tokens} does not match routed expert rows {packed.shape[0]}")
-    return packed
+        if offset > limit:
+            raise ValueError(f"Rollout expert IDs exceed DModel packed length: {offset} > {limit}")
+        selected = record[src]
+        if layer_ids is not None:
+            selected = selected[:, layer_ids]
+        if selected.shape[0] and (selected.min() < 0 or selected.max() >= num_experts):
+            raise ValueError(f"Rollout expert IDs must be in [0, {num_experts})")
+        packed[dst] = selected.cpu().numpy() if isinstance(selected, torch.Tensor) else selected
+
+    return torch.from_numpy(packed)
 
 
 class _ReplayTopK(TorchFunctionMode):

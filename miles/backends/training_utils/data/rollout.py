@@ -111,12 +111,13 @@ def get_rollout_data(
                 )
             ]
     if "rollout_routed_experts" in rollout_data:
-        rollout_data["rollout_routed_experts"] = [
-            _copied_numpy_tensor(
-                resolve_routed_experts(r, len(tokens) - 1, args.num_layers, args.moe_router_topk)
-            )
-            for r, tokens in zip(rollout_data["rollout_routed_experts"], rollout_data["tokens"], strict=True)
-        ]
+        # DModel gathers its CP rows directly from Ray's read-only arrays during packing.
+        shared = args.train_backend == "dmodel" and args.object_store_backend == "ray"
+        records = []
+        for ref, tokens in zip(rollout_data["rollout_routed_experts"], rollout_data["tokens"], strict=True):
+            rows = resolve_routed_experts(ref, len(tokens) - 1, args.num_layers, args.moe_router_topk)
+            records.append(rows if shared else _copied_numpy_tensor(rows))
+        rollout_data["rollout_routed_experts"] = records
     if "rollout_indexer_topk" in rollout_data:
         rollout_data["rollout_indexer_topk"] = [
             _copied_numpy_tensor(r) for r in rollout_data["rollout_indexer_topk"]
