@@ -70,6 +70,7 @@ class DataBufferConstructorInput:
     args: Namespace
     unused_handler_fn: Callable[[list[Sample]], None]  # --async-unused-samples-handler, applied to unused groups
     trainer_model_id: str | None = None
+    refill: Callable[["DataBufferInput", int | None], bool] | None = None
 
 
 @dataclass
@@ -130,7 +131,8 @@ class DefaultDataBuffer(DataBuffer):
         training consumes.
     (2) unused handling: ``--async-unused-samples-handler`` decides what happens
         to aborted and stale groups: drop discards them, retry recycles their
-        prompts for regeneration. Missing-reward and custom-filter rejections
+        prompts for regeneration. Refill keeps current siblings on terminal
+        sample failures and expiry. Explicit aborts, missing rewards and custom-filter rejections
         are discarded directly.
     """
 
@@ -148,6 +150,7 @@ class DefaultDataBuffer(DataBuffer):
         self._rng = random.Random(getattr(args, "seed", None))
 
         self._unused_handler_fn = input.unused_handler_fn
+        self._refill = input.refill
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
         self._cond = asyncio.Condition()
         self._current_version: int | None = None
@@ -160,6 +163,7 @@ class DefaultDataBuffer(DataBuffer):
 
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
+        self._metric_complete_groups = 0
         self._metric_stale_groups = 0
         self._metric_consumed_staleness: list[int] = []
         self._metric_selected_newest_lag: list[int] = []
@@ -209,12 +213,19 @@ class DefaultDataBuffer(DataBuffer):
             self._unused_handler_fn(input.prompt_group)
             return False
 
+        # An incomplete group has no variance yet. Complete groups still pass the
+        # normal reward filter before we consider refilling stale slots on get.
+        if self._refill and any(sample.status == Sample.Status.PENDING for sample in iter_samples(input.group)):
+            self._refill(input, self._published_version)
+            return False
+
         output = apply_missing_reward_filter(self._args, input.group)
         if not output.keep:
             self._metric_gatherer.on_dynamic_filter_drop(reason=output.reason)
             self.report_pool("reject", reason=output.reason)
             return False
 
+        self._metric_complete_groups += 1
         self._metric_gatherer.on_group_before_dynamic_filter(self._args, input.group)
         output = call_dynamic_filter(self._dynamic_filter, self._args, input.group)
         if not output.keep:
@@ -241,6 +252,8 @@ class DefaultDataBuffer(DataBuffer):
                     self.report_pool("get")
                 self._cond.notify_all()  # wake producers blocked on a full buffer
 
+                if self._refill and self._refill(entry, current_version):
+                    continue
                 version_stats = group_weight_version_stats(entry.group)
                 staleness = version_stats.oldest_lag(current_version)
                 if staleness is not None:
@@ -278,6 +291,7 @@ class DefaultDataBuffer(DataBuffer):
         prefix = "rollout/fully_async/"
         metrics = {
             f"{prefix}queue_size": len(self._buffer),
+            f"{prefix}complete_groups": self._metric_complete_groups,
             f"{prefix}aborted_groups_filtered": self._metric_aborted_groups,
             f"{prefix}stale_groups_filtered": self._metric_stale_groups,
             **self._metric_gatherer.collect(),
@@ -314,6 +328,7 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_versioned_tokens = 0
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
+        self._metric_complete_groups = 0
         self._metric_aborted_groups = self._metric_stale_groups = 0
         return metrics
 

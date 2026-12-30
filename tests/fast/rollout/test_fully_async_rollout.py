@@ -1269,3 +1269,125 @@ async def test_worker_bounds_in_flight_groups(monkeypatch):
     release.set()
     output = await drain
     assert len(output.samples) == 2
+
+
+def refill_worker(monkeypatch, source, generate_sample, **kwargs):
+    monkeypatch.setattr(rollout_common, "generate_and_rm", generate_sample)
+    monkeypatch.setattr(rollout_common, "policy_uses_routing_key", lambda _: False)
+    args = make_args(
+        group_rm=False,
+        max_weight_staleness=6,
+        async_unused_samples_handler="refill",
+        rollout_sample_max_retries=0,
+        async_max_concurrent_samples=kwargs.pop("async_max_concurrent_samples", 2),
+        **kwargs,
+    )
+    fn = make_fn(monkeypatch, args, source, generate=rollout_common.generate_and_rm_group)
+    fn._output = data_buffer.DefaultDataBuffer(
+        data_buffer.DataBufferConstructorInput(
+            args=args, unused_handler_fn=fn._handle_unused, refill=fn._refill_partial
+        )
+    )
+    fn.set_weight_version(10)
+    return fn
+
+
+async def test_refill_keeps_fresh_sibling_until_publish_and_does_not_block(monkeypatch):
+    first = make_group(1, weight_versions=["5"])
+    second = make_group(2, weight_versions=["10"])
+    calls = []
+
+    async def generate(state, sample, sampling_params, evaluation=False):
+        calls.append(sample.index)
+        if sample.index == 11:
+            if calls.count(11) == 1:
+                raise RolloutSampleError("owned trial failed")
+            return make_group(1, weight_versions=["11"], reward=0)[1]
+        return sample
+
+    fn = refill_worker(monkeypatch, FakeDataSource([first, second]), generate)
+    await fn._output.put(await fn._submit_one_group()[0])
+    assert len(fn._deferred) == 1 and not fn._repairs
+    fn.set_weight_version(10)
+    await fn._output.put(await fn._submit_one_group()[0])
+    assert (await fn._output.get(10)).group == second
+    fn.set_weight_version(11)
+    await fn._output.put(await fn._submit_one_group()[0])
+    got = (await fn._output.get(11)).group
+    assert got[0] is first[0] and got[1].reward == 0
+    assert calls == [10, 11, 20, 21, 11]
+    assert fn._scheduler.samples_in_flight == 0
+
+
+async def test_refill_rechecks_stale_branch_on_dequeue_and_keeps_slot_seed(monkeypatch):
+    first = make_group(1, weight_versions=["5"])
+    first[1].branches = [make_group(1, weight_versions=["4"])[1]]
+    second = make_group(2, weight_versions=["10"])
+    calls = []
+
+    async def generate(state, sample, sampling_params, evaluation=False):
+        calls.append((sample.index, sampling_params["sampling_seed"]))
+        return make_group(1, weight_versions=["11"])[1]
+
+    fn = refill_worker(
+        monkeypatch, FakeDataSource(), generate, sglang_enable_deterministic_inference=True, rollout_seed=37
+    )
+    for group in (first, second):
+        await fn._output.put(data_buffer.DataBufferInput(group, group))
+    fn.set_weight_version(11)
+    assert (await fn._output.get(11)).group == second
+    await fn._output.put(await fn._submit_one_group()[0])
+    got = (await fn._output.get(11)).group
+    assert got[0] is first[0] and got[1].oldest_weight_version == 11
+    assert calls == [(11, 38)]
+
+
+async def test_refill_does_not_resubmit_explicit_abort_or_homogeneous_groups(monkeypatch):
+    fn = refill_worker(
+        monkeypatch,
+        FakeDataSource(),
+        None,
+        dynamic_sampling_filter_path="miles.rollout.filter_hub.common_filters.apply_reward_nonzero_std_filter",
+    )
+    for score in (0, 1):
+        group = make_group(1, weight_versions=["10"], reward=score)
+        await fn._output.put(data_buffer.DataBufferInput(group, group))
+    group = make_group(3, weight_versions=["10"])
+    group[1].status = Sample.Status.ABORTED
+    await fn._output.put(data_buffer.DataBufferInput(group, group))
+    m = fn._output.get_metrics()
+    assert m["rollout/fully_async/queue_size"] == 0
+    assert m["rollout/fully_async/aborted_groups_filtered"] == 1
+    assert not fn._repairs and not fn._deferred
+
+
+async def test_refill_32_slots_rescans_after_publication_and_does_not_mutate_survivors(monkeypatch):
+    group = [replace(make_group(2, weight_versions=["8"])[0], index=i) for i in range(32)]
+    group[4].weight_versions = make_group(2, weight_versions=["4"])[0].weight_versions
+    group[7].status = Sample.Status.PENDING
+    group[7].reward = None
+    calls = []
+
+    async def generate(state, sample, sampling_params, evaluation=False):
+        calls.append(sample.index)
+        assert sample.status == Sample.Status.PENDING and sample.reward is None
+        return replace(make_group(2, weight_versions=["11"], reward=0)[0], index=sample.index)
+
+    fn = refill_worker(
+        monkeypatch, FakeDataSource(), generate, n_samples_per_prompt=32, async_max_concurrent_samples=32
+    )
+    await fn._output.put(data_buffer.DataBufferInput(group, group))
+    assert len(fn._deferred[0][1]) == 31
+    assert fn._output.get_metrics()["rollout/fully_async/complete_groups"] == 0
+    fn.set_weight_version(11)
+    await fn._output.put(await fn._submit_one_group()[0])
+    got = (await asyncio.wait_for(fn._output.get(11), 3)).group
+    assert sorted(calls) == [4, 7]
+    assert len(got) == 32
+    for idx, sample in enumerate(got):
+        assert sample.index == idx
+        if idx not in calls:
+            assert sample is group[idx]
+    assert fn._refill_counts["expired_slots"] == fn._refill_counts["failed_slots"] == 1
+    assert fn._output.get_metrics()["rollout/fully_async/complete_groups"] == 1
+    assert fn._output.get_metrics()["rollout/fully_async/complete_groups"] == 0

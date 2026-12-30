@@ -91,3 +91,11 @@ def test_episode_conversion_preserves_group_denominator_and_windows():
     assert sum(data["sample_weights"]) == pytest.approx(data["dynamic_global_batch_size"])
     assert data["raw_reward"] == [0.0, 1.0]
     assert all(span["version"] == "7" for calls in data["weight_versions"] for call in calls for span in call)
+
+
+@pytest.mark.parametrize("score", [0, 1])
+def test_graded_timeout_preserves_score_and_marks_episode_truncated(score):
+    original, samples, receipt = branch_samples()
+    episode = _assemble_episode(original, samples, dict(receipt, reward=score, agent_stop_reason="agent_timeout"))
+    assert episode.status == Sample.Status.TRUNCATED and episode.reward == score
+    assert episode.tokens is samples[0].tokens and episode.loss_mask is samples[0].loss_mask

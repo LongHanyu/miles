@@ -15,6 +15,7 @@ async def generate_group(
     generate: Callable[[int, Sample], Awaitable[Sample | list[Sample]]],
     *,
     max_retries: int = 0,
+    retain_partial: bool = False,
     sample_done_callback: Callable[[], None] | None = None,
 ) -> list[Sample | list[Sample]]:
     if max_retries < 0:
@@ -28,6 +29,12 @@ async def generate_group(
                 raise
             except Exception as exc:
                 if attempt == max_retries:
+                    if retain_partial and isinstance(exc, RolloutSampleError):
+                        # Only an owned, terminal failure may be retried. Never resubmit
+                        # an explicit abort, cancellation or an unconfirmed delivery.
+                        sample.reset_for_retry()
+                        sample.status = Sample.Status.PENDING
+                        return sample
                     return exc
                 logger.warning(
                     "Retrying rollout sample index=%s group=%s retry=%s/%s error=%s",

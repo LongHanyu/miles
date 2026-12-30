@@ -18,6 +18,7 @@ rollout engines, pausing producer submissions for the duration of the
 
 import asyncio
 import logging
+from collections import Counter, deque
 from dataclasses import replace
 
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
@@ -32,6 +33,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainOutput,
     RolloutSampleError,
 )
+from miles.rollout.filter_hub.base_types import iter_samples
 from miles.rollout.fully_async_data_buffer import (
     DataBuffer,
     DataBufferConstructorInput,
@@ -72,7 +74,18 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self.state = GenerateState(input.args)
         # default to sample level backfill for fully async rollout
         self._scheduler = make_submission_scheduler(input.args, default="sample")
-        assert input.args.async_unused_samples_handler in ("retry", "drop")
+        assert input.args.async_unused_samples_handler in ("retry", "drop", "refill")
+        self._refill_enabled = input.args.async_unused_samples_handler == "refill"
+        self._repairs = deque()
+        self._deferred = []
+        self._refill_counts = Counter()
+        if self._refill_enabled and (
+            input.args.max_weight_staleness is None
+            or input.args.custom_async_data_buffer_path
+            or input.args.group_rm
+            or resolve_megatron_config(input.args).is_multi_policy
+        ):
+            raise ValueError("refill needs a single policy, bounded staleness, individual rewards and the default buffer")
         # applied to every group we do not train on; "drop" discards instead of recycling
         self._handle_unused = (
             self._recycle if input.args.async_unused_samples_handler == "retry" else (lambda prompt_group: None)
@@ -86,6 +99,9 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._published_versions: dict[str | None, int] = {}
 
     def set_weight_version(self, version: int, trainer_model_id: str | None = None) -> None:
+        if self._deferred and version != self._published_versions.get(trainer_model_id):
+            self._repairs.extend(self._deferred)
+            self._deferred.clear()
         self._published_versions[trainer_model_id] = version
         if self._output is not None:
             self._output.report_pool("weight_published", current_version=version, trainer_model_id=trainer_model_id)
@@ -99,7 +115,11 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             )
             buffer_cls = load_function(self.args.custom_async_data_buffer_path) or default_buffer_cls
             self._output = buffer_cls(
-                DataBufferConstructorInput(args=self.args, unused_handler_fn=self._handle_unused)
+                DataBufferConstructorInput(
+                    args=self.args,
+                    unused_handler_fn=self._handle_unused,
+                    refill=self._refill_partial if self._refill_enabled else None,
+                )
             )
             for model_id, version in self._published_versions.items():
                 self._output.report_pool("weight_published", current_version=version, trainer_model_id=model_id)
@@ -134,19 +154,75 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return max(1, x // self.args.n_samples_per_prompt)
         return self.args.rollout_batch_size
 
-    def _submit_one_group(self) -> tuple[asyncio.Task, list[Sample]]:
-        samples = self.data_source.get_samples(1)
-        self._scheduler.on_submit(samples)
-        [prompt_group] = samples
-        return asyncio.create_task(self._generate_group(prompt_group)), prompt_group
+    def _fresh(self, member, version: int | None) -> bool:
+        # Branches from one trial share a reward. Expire the slot as a unit.
+        versions = [
+            part.oldest_weight_version for sample in iter_samples([member]) for part in (sample, *sample.branches)
+        ]
+        if not versions or None in versions:
+            raise ValueError("refill requires a policy version for every trajectory")
+        return version is None or version - min(versions) <= self.args.max_weight_staleness
 
-    async def _generate_group(self, prompt_group: list[Sample]) -> DataBufferInput:
+    def _refill_partial(self, entry: DataBufferInput, version: int | None) -> bool:
+        retained = {}
+        failed = 0
+        for idx, member in enumerate(entry.group):
+            if any(s.status == Sample.Status.PENDING for s in iter_samples([member])):
+                failed += 1
+            elif self._fresh(member, version):
+                retained[idx] = member
+        missing = len(entry.group) - len(retained)
+        if not missing:
+            return False
+        self._refill_counts["failed_slots"] += failed
+        self._refill_counts["expired_slots"] += missing - failed
+        if retained:
+            # After exhausting immediate retries, wait for a new policy before
+            # trying again. Late completions never block other ready groups.
+            queue = self._deferred if failed else self._repairs
+            queue.append((entry.prompt_group, retained))
+        else:
+            self._refill_counts["empty_groups"] += 1
+        logger.info(
+            "Partial group %s retained %d/%d, failed=%d",
+            first_sample(entry.prompt_group).group_index,
+            len(retained),
+            len(entry.group),
+            failed,
+        )
+        return True
+
+    def _submit_one_group(self) -> tuple[asyncio.Task, list[Sample]]:
+        while self._repairs:
+            prompt_group, saved = self._repairs.popleft()
+            version = next(iter(self._published_versions.values()), None)
+            retained = {idx: member for idx, member in saved.items() if self._fresh(member, version)}
+            self._refill_counts["expired_slots"] += len(saved) - len(retained)
+            if not retained:
+                self._refill_counts["empty_groups"] += 1
+                continue
+            for idx, sample in enumerate(prompt_group):
+                if idx not in retained:
+                    sample.reset_for_retry()
+                    sample.status = Sample.Status.PENDING
+            self._refill_counts["reused_slots"] += len(retained)
+            self._refill_counts["resubmitted_slots"] += len(prompt_group) - len(retained)
+            break
+        else:
+            [prompt_group] = self.data_source.get_samples(1)
+            retained = {} if self._refill_enabled else None
+        # Retained slots release their scheduler credits without a model call.
+        self._scheduler.on_submit([prompt_group])
+        return asyncio.create_task(self._generate_group(prompt_group, retained)), prompt_group
+
+    async def _generate_group(self, prompt_group: list[Sample], retained=None) -> DataBufferInput:
         result = await generate_and_rm_group(
             self.state,
             prompt_group,
             sampling_params=self.state.sampling_params.copy(),
             evaluation=False,
             sample_done_callback=self._scheduler.sample_done_callback,
+            **({"retained": retained} if retained is not None else {}),
         )
         return DataBufferInput(prompt_group=prompt_group, group=result)
 
@@ -247,7 +323,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             self._sample_filter(args, data)
 
         self._output.report_pool("batch_ready", rollout_id=input.rollout_id, trainer_model_id=input.trainer_model_id)
-        return RolloutFnTrainOutput(samples=data, metrics=self._output.get_metrics(input.trainer_model_id))
+        metrics = self._output.get_metrics(input.trainer_model_id)
+        if self._refill_enabled:
+            metrics.update({f"rollout/refill/{k}": n for k, n in self._refill_counts.items()})
+            metrics["rollout/refill/pending_groups"] = len(self._repairs) + len(self._deferred)
+            self._refill_counts.clear()
+        return RolloutFnTrainOutput(samples=data, metrics=metrics)
 
     def _recycle(self, prompt_group: list[Sample]) -> None:
         for sample in prompt_group:

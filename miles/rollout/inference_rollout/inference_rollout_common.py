@@ -145,6 +145,7 @@ async def generate_and_rm_group(
     sampling_params: dict[str, Any],
     evaluation: bool = False,
     sample_done_callback: Callable[[], None] | None = None,
+    retained: dict[int, Sample | list[Sample]] | None = None,
 ) -> list[Sample]:
     args = state.args
 
@@ -160,6 +161,9 @@ async def generate_and_rm_group(
     logger.debug(f"{log_prefix} Starting group with {len(group)} samples")
 
     async def generate_sample(idx, sample):
+        # Keep the original slot index for routing, sample identity and seed.
+        if retained is not None and idx in retained:
+            return retained[idx]
         current_sampling_params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
@@ -170,6 +174,7 @@ async def generate_and_rm_group(
         generate_sample,
         max_retries=0 if evaluation else getattr(args, "rollout_sample_max_retries", 0),
         sample_done_callback=sample_done_callback,
+        retain_partial=retained is not None,
     )
     logger.debug(f"{log_prefix} [group] All {len(group)} samples completed")
     if state.aborted:

@@ -979,13 +979,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--async-unused-samples-handler",
                 type=str,
-                choices=["retry", "drop"],
+                choices=["retry", "drop", "refill"],
                 default="drop",
                 help=(
                     "What to do with a finished group fully async mode does not train on "
                     "(aborted, or beyond --max-weight-staleness): drop "
-                    "(default) discards the group; retry recycles its prompts into the data "
-                    "source for regeneration. Groups rejected by "
+                    "(default) discards the group. retry regenerates all prompts. "
+                    "refill retains fresh trajectories and replaces failed or expired slots "
+                    "in the default single-policy buffer. Groups rejected by "
                     "--dynamic-sampling-filter-path are always dropped."
                 ),
             )
