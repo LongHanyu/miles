@@ -1,3 +1,4 @@
+import os
 import socket
 from argparse import Namespace
 from collections.abc import Sequence
@@ -120,8 +121,13 @@ def connect_rollout_engines_from_distributed(
             )
         )
         rank_cursor += engine_gpu_counts[i]
+    publish_options = None
+    if net := os.getenv("RL_PUBLISH_NCCL_NET"):
+        publish_options = dist.ProcessGroupNCCL.Options()
+        publish_options.config.net_name = net
     model_update_groups = init_process_group(
         backend="nccl",
+        pg_options=publish_options,
         init_method=f"tcp://{master_address}:{master_port}",
         world_size=world_size,
         rank=0,

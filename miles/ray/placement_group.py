@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import socket
 from typing import NamedTuple
 
@@ -104,7 +105,14 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
         ray.kill(actor)
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    if order := os.getenv("RL_NODE_ORDER"):
+        hosts = order.split(",")
+        if len(set(hosts)) != len(hosts) or set(hosts) != {b[1] for b in bundle_infos}:
+            raise RuntimeError("Ray placement differs from the validated training and rollout nodes")
+        sorted_bundle_infos = sorted(bundle_infos, key=lambda b: (hosts.index(b[1]), b[2]))
+        logger.info("Validated Ray placement in rank order: %s", sorted_bundle_infos)
+    else:
+        sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
