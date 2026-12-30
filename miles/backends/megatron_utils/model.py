@@ -360,18 +360,20 @@ def forward_only(
 
             set_tokens_per_adapter_slot(model, batch["adapter_token_counts"])
 
-        output_tensor = model(
-            input_ids=tokens,
-            position_ids=None,
-            attention_mask=None,
-            labels=None,
-            packed_seq_params=packed_seq_params,
-            loss_mask=batch["input_loss_masks"],
-            **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
-            **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
-            fp32_output=fp32_output,
-            **chunked_head_kwargs(args),
-        )
+        routes = getattr(data_iterator, "scored_routes", None)
+        with routes.record(data_iterator, tokens) if routes is not None and not store_prefix else nullcontext():
+            output_tensor = model(
+                input_ids=tokens,
+                position_ids=None,
+                attention_mask=None,
+                labels=None,
+                packed_seq_params=packed_seq_params,
+                loss_mask=batch["input_loss_masks"],
+                **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
+                **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
+                fp32_output=fp32_output,
+                **chunked_head_kwargs(args),
+            )
 
         callback_kwargs = dict(
             args=args,
@@ -543,9 +545,11 @@ def run_forward_backward_pass(
                 forward_kwargs.update(x)
 
             forward_kwargs.update(chunked_head_kwargs(args))
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
+            routes = getattr(data_iterator, "scored_routes", None)
+            with routes.replay(data_iterator, batch["tokens"]) if routes is not None else nullcontext():
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage

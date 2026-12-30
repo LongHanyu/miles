@@ -79,6 +79,7 @@ from .model import (
 from .named_weights import named_params_and_buffers
 from .optimizer_utils import reset_optimizer_state
 from .parallel import verify_megatron_parallel_state
+from .native_r2 import native_replay
 from .replay_utils import register_replay_list_moe
 
 logging.getLogger("megatron").setLevel(logging.WARNING)
@@ -691,7 +692,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     indices_are_token_positions=m.replay_indices_are_token_positions,
                 )
 
-        with inverse_timer("train_wait"), timer("train"):
+        with inverse_timer("train_wait"), timer("train"), native_replay(self.args, data_iterator, rollout_id):
             if self.args.compute_advantages_and_returns:
                 if "ref" in self.weights_backuper.backup_tags:
                     self._set_replay_stage("fallthrough")
@@ -719,6 +720,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
                 if not skip_actor_forward_only and (
                     not self.args.use_rollout_logprobs
+                    or getattr(self.args, "moe_enable_routing_replay", False)
                     or self.args.get_mismatch_metrics
                     or "sequence_group_ids" in rollout_data
                 ):
@@ -734,7 +736,7 @@ class MegatronTrainRayActor(TrainRayActor):
                             num_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="",
-                            keep_train_mode=(
+                            keep_train_mode=getattr(self.args, "moe_enable_routing_replay", False) or (
                                 "sequence_group_ids" in rollout_data
                                 and self.args.advantage_estimator == "gspo"
                                 and not self.args.attention_dropout
