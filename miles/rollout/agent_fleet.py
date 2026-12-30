@@ -5,6 +5,7 @@ calls through its proxy. Miles converts those calls into branch samples and
 groups the samples under the trial's verifier reward.
 """
 
+import logging
 from copy import copy
 from dataclasses import replace
 
@@ -12,6 +13,7 @@ from ava_core.core.proxy.session import SessionProxyError
 from ava_core.core.trace import iter_trace_nodes
 from ava_core.generate.agent_fleet import FleetTrialFailed, FleetTrialUnknown
 from miles.rollout.avacore_rollout import AvaCoreRollout, generate as native_generate
+from miles.rollout.base_types import GenerateFnOutput
 from miles.rollout.errors import FatalRolloutError, RolloutSampleError
 from miles.rollout.inference_rollout.inference_rollout_common import InferenceRolloutFn
 
@@ -97,7 +99,13 @@ async def generate(input):
     )
     try:
         return await native_generate(replace(input, sample=fresh))
-    except (FleetTrialUnknown, SessionProxyError) as error:
+    except FleetTrialUnknown as error:
+        if not getattr(error, "abort_sample", False):
+            raise FatalRolloutError(str(error)) from error
+        # An unconfirmed request may still own a sandbox. Do not send a duplicate.
+        logging.getLogger(__name__).error("Aborting unconfirmed sample %s: %s", sample.index, error)
+        return GenerateFnOutput(samples=replace(sample, status=sample.Status.ABORTED, reward=None))
+    except SessionProxyError as error:
         raise FatalRolloutError(str(error)) from error
     except FleetTrialFailed as error:
         raise RolloutSampleError(str(error)) from error

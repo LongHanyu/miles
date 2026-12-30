@@ -99,3 +99,25 @@ def test_graded_timeout_preserves_score_and_marks_episode_truncated(score):
     episode = _assemble_episode(original, samples, dict(receipt, reward=score, agent_stop_reason="agent_timeout"))
     assert episode.status == Sample.Status.TRUNCATED and episode.reward == score
     assert episode.tokens is samples[0].tokens and episode.loss_mask is samples[0].loss_mask
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_relay_aborts_only_its_sample(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from miles.rollout import agent_fleet
+    from miles.rollout.base_types import GenerateFnInput
+
+    sample, _, _ = branch_samples()
+    trial = GenerateFnInput(state=Namespace(avacore=True), sample=sample, sampling_params={}, evaluation=False)
+    unknown = agent_fleet.FleetTrialUnknown("lost receipt")
+    generate = AsyncMock(side_effect=unknown)
+    monkeypatch.setattr(agent_fleet, "native_generate", generate)
+    with pytest.raises(agent_fleet.FatalRolloutError):
+        await agent_fleet.generate(trial)
+    unknown.abort_sample = True
+    generate.reset_mock()
+    result = await agent_fleet.generate(trial)
+    generate.assert_awaited_once()
+    assert result.samples.status == Sample.Status.ABORTED
+    assert result.samples.reward is None
